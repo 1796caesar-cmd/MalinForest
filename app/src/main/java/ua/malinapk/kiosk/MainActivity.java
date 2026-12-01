@@ -2051,6 +2051,19 @@ public class MainActivity extends Activity {
         if(w==7){p.edit().putBoolean("new_year_countdown",!p.getBoolean("new_year_countdown",true)).apply();updateNewYearCountdown();seasonSettings();}
       }).setNegativeButton("Назад",(d,w)->elementsSettings()).show();
   }
+  private static String formatNewYearDays(int days){
+    int last=days%10,lastTwo=days%100;
+    boolean teen=lastTwo>=11&&lastTwo<=14;
+    String prefix="🎄 До Нового року ";
+    if(!teen&&last==1)return prefix+"залишився "+days+" день";
+    if(!teen&&last>=2&&last<=4)return prefix+"залишилося "+days+" дні";
+    return prefix+"залишилося "+days+" днів";
+  }
+  private static String formatNewYearHours(long hours){
+    // Після «менше» потрібен родовий відмінок: 1 години, 21 години, 2 годин.
+    String unit=hours%10==1&&hours%100!=11?" години":" годин";
+    return "🎄 До Нового року залишилося менше "+hours+unit;
+  }
   private void updateNewYearCountdown(){
     if(newYearCountdown==null)return;
     if(!getPreferences(0).getBoolean("new_year_countdown",true)){newYearCountdown.setVisibility(View.GONE);return;}
@@ -2064,10 +2077,10 @@ public class MainActivity extends Activity {
       if(day==31){
         long hours=remaining/3600000L;
         // "менше N годин" має залишатися математично правдивим, навіть рівно о 09:00.
-        value="🎄 До Нового року залишилось менше "+(hours+1)+" годин";
+        value=formatNewYearHours(hours+1);
       }else{
         int days=(int)Math.ceil(remaining/86400000.0);
-        value="🎄 До Нового року залишилось "+days+" днів";
+        value=formatNewYearDays(days);
       }
     }else if(month==Calendar.JANUARY&&day==1)value="🎉 З Новим "+year+" роком!";
     newYearCountdown.setText(value);
