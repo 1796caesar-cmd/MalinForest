@@ -209,6 +209,9 @@ public class MainActivity extends Activity {
 
     videoLayer=new FrameLayout(this);videoLayer.setBackgroundColor(0xFF101A14);
     content.addView(videoLayer,new FrameLayout.LayoutParams(-1,-1));
+    videoLayer.addOnLayoutChangeListener((v,l,t,r,b,ol,ot,or,ob)->{
+      if(r-l!=or-ol||b-t!=ob-ot)layoutYoutube();
+    });
     video=new FitVideoView(this);
     video.setStretchMode(getPreferences(0).getBoolean("stretch_video",true));
     videoLayer.addView(video,new FrameLayout.LayoutParams(-1,-1,Gravity.CENTER));
@@ -1060,7 +1063,7 @@ public class MainActivity extends Activity {
             int nh=Math.round(nw/ratio);if(nh>root.getHeight()-lp.topMargin){nh=root.getHeight()-lp.topMargin;nw=Math.round(nh*ratio);}
             lp.width=nw;lp.height=nh;
           }else{lp.leftMargin=Math.max(0,Math.min(root.getWidth()-lp.width,x+dx));lp.topMargin=Math.max(0,Math.min(root.getHeight()-lp.height,y+dy));}
-          alertTile.setLayoutParams(lp);if(youtubeWeb!=null)layoutYoutube();if(screenNewsShowing)handler.post(()->updateNewsTextFlow());return true;}
+          alertTile.setLayoutParams(lp);if(screenNewsShowing)handler.post(()->updateNewsTextFlow());return true;}
         if(e.getAction()==MotionEvent.ACTION_UP){alertSaveBounds();if(screenNewsShowing)handler.post(()->updateNewsTextFlow());return true;}return true;
       }};
     edit.setOnTouchListener(move);resize.setOnTouchListener(move);
@@ -1081,7 +1084,6 @@ public class MainActivity extends Activity {
     if(style.equals("none")){alertTile.setBackgroundColor(Color.TRANSPARENT);alertTile.setElevation(0);}
     else{alertTile.setBackground(bg(Color.argb(style.equals("border")?20:Math.round(opacity*2.55f),10,22,28),12));alertTile.setElevation(dp(3));}
     if(screenNewsShowing)handler.post(()->updateNewsTextFlow());
-    if(youtubeWeb!=null)layoutYoutube();
     // WebView відображає сайт із власним фоном: прозорість підкладки не робить сайт прозорим.
     handler.removeCallbacks(alertRefresh);
     if(alertInterval()>0&&show&&!silenceActive&&!siteOpen&&!birthdayShowing&&gameOverlay==null)handler.postDelayed(alertRefresh,Math.max(10,alertInterval())*1000L);
@@ -1565,21 +1567,21 @@ public class MainActivity extends Activity {
   private void layoutYoutube(){
     if(youtubeWeb==null||videoLayer.getWidth()<=0||videoLayer.getHeight()<=0)return;
     int w=videoLayer.getWidth(),h=videoLayer.getHeight();
-    Rect area=new Rect(0,dp(86),w,Math.max(dp(86)+1,h-dp(128))),best=new Rect(area);
-    if(alertTile!=null&&alertTile.getVisibility()==View.VISIBLE){
-      FrameLayout.LayoutParams map=(FrameLayout.LayoutParams)alertTile.getLayoutParams();
-      Rect cut=new Rect(map.leftMargin,map.topMargin,map.leftMargin+map.width,map.topMargin+map.height);
-      if(cut.intersect(area)){
-        Rect[] choices={new Rect(area.left,area.top,cut.left,area.bottom),new Rect(cut.right,area.top,area.right,area.bottom),
-          new Rect(area.left,area.top,area.right,cut.top),new Rect(area.left,cut.bottom,area.right,area.bottom)};
-        long score=-1;
-        for(Rect r:choices){long a=(long)r.width()*r.height();if(r.width()>=dp(200)&&r.height()>=dp(200)&&a>score){best=r;score=a;}}
-      }
+    boolean stretch=getPreferences(0).getBoolean("stretch_video",true);
+    // Use the whole background, including the area behind the app's status panels and alert map.
+    // With stretch enabled, render the standard 16:9 player and scale its view to fill the panel.
+    // This avoids the letterboxing caused by a non-16:9 viewport without cropping the iframe.
+    int pw=w,ph=h;
+    if(stretch){
+      if((long)w*9>(long)h*16)pw=Math.max(1,Math.round(h*16f/9f));
+      else ph=Math.max(1,Math.round(w*9f/16f));
     }
     FrameLayout.LayoutParams lp=(FrameLayout.LayoutParams)youtubeWeb.getLayoutParams();
-    if(lp.leftMargin!=best.left||lp.topMargin!=best.top||lp.rightMargin!=w-best.right||lp.bottomMargin!=h-best.bottom){
-      lp.leftMargin=best.left;lp.topMargin=best.top;lp.rightMargin=w-best.right;lp.bottomMargin=h-best.bottom;youtubeWeb.setLayoutParams(lp);
+    if(lp.width!=pw||lp.height!=ph||lp.gravity!=Gravity.CENTER){
+      lp.width=pw;lp.height=ph;lp.gravity=Gravity.CENTER;youtubeWeb.setLayoutParams(lp);
     }
+    youtubeWeb.setScaleX(stretch?(float)w/pw:1f);
+    youtubeWeb.setScaleY(stretch?(float)h/ph:1f);
   }
   private void startYoutube(){
     if(!youtubeMode()||siteOpen||birthdayShowing||silenceActive||gameOverlay!=null)return;
@@ -1597,11 +1599,10 @@ public class MainActivity extends Activity {
         Uri u=Uri.parse(url);String host=u.getHost();return !"https".equals(u.getScheme())||host==null||!(host.equals("youtube.com")||host.endsWith(".youtube.com"));}
       @Override public void onPageFinished(WebView v,String url){if(v==youtubeWeb)syncYoutubePlayback();}
     });
-    // Reserve the upper status strip and bottom app controls so they do not cover the embedded player.
-    FrameLayout.LayoutParams lp=new FrameLayout.LayoutParams(-1,-1);lp.topMargin=dp(86);lp.bottomMargin=dp(128);
-    videoLayer.addView(player,1,lp);
-    videoLayer.post(this::layoutYoutube);
-    player.addOnLayoutChangeListener((v,l,t,r,b,ol,ot,or,ob)->{if(v==youtubeWeb&&(r-l!=or-ol||b-t!=ob-ot))layoutYoutube();});
+    // Place the player below the existing seasonal effects and app UI, like local videos.
+    videoLayer.addView(player,1,new FrameLayout.LayoutParams(-1,-1,Gravity.CENTER));
+    layoutYoutube();
+    updateSeasonVisibility();
     try(InputStream in=getAssets().open("new_year_youtube.html");ByteArrayOutputStream out=new ByteArrayOutputStream()){
       byte[] bytes=new byte[4096];int count;while((count=in.read(bytes))!=-1)out.write(bytes,0,count);
       String html=out.toString("UTF-8").replace("__VIDEO_IDS__",new JSONArray(ids).toString())
@@ -2197,7 +2198,7 @@ public class MainActivity extends Activity {
     if(seasonVideoOverlay==null)return;
     boolean on=getPreferences(0).getBoolean("season_enabled",false);
     boolean videoVisible=!siteOpen&&!screenNewsShowing&&!birthdayShowing&&!silenceActive&&gameOverlay==null;
-    seasonVideoOverlay.setVisibility(on&&videoVisible&&!youtubeMode()?View.VISIBLE:View.GONE);
+    seasonVideoOverlay.setVisibility(on&&videoVisible?View.VISIBLE:View.GONE);
     if(birthdayOverlay!=null){
       for(int i=0;i<birthdayOverlay.getChildCount();i++){
         View v=birthdayOverlay.getChildAt(i);
@@ -2327,7 +2328,7 @@ public class MainActivity extends Activity {
     String[] opts={"Розтягувати відео: "+(stretch?"увімкнено":"вимкнено"),"Регулювання звуку"};
     new AlertDialog.Builder(this).setTitle("Звуки та відео").setItems(opts,(d,w)->{
       if(w==0){boolean on=!getPreferences(0).getBoolean("stretch_video",true);
-        getPreferences(0).edit().putBoolean("stretch_video",on).apply();video.setStretchMode(on);
+        getPreferences(0).edit().putBoolean("stretch_video",on).apply();video.setStretchMode(on);layoutYoutube();
         mediaSettings();}
       if(w==1)volumeSettings();
     }).setNegativeButton("Назад",(d,w)->settings()).show();
