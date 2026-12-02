@@ -569,6 +569,9 @@ public class MainActivity extends Activity {
     empty.setText("Відео ще не додано\n\nУтримуйте верхню панель, щоб вибрати папку Movies/ForestKiosk");}
   private void playCurrent(){
     if(siteOpen||screenNewsShowing||birthdayShowing||silenceActive||gameOverlay!=null)return;
+    // VideoView requests audio focus while opening a URI, even if its volume is zero.
+    // Set the focus policy before showing/opening the local video (including surface recreation).
+    configureLocalVideoAudioFocus();
     resumeYoutubeIfHome();
     if(playlist.isEmpty()){showEmpty();return;}
     video.setVisibility(View.VISIBLE);empty.setVisibility(View.GONE);
@@ -1551,6 +1554,19 @@ public class MainActivity extends Activity {
   private boolean youtubeAudioOnly(){return getPreferences(0).getBoolean("new_year_youtube_audio_only",false);}
   private boolean youtubeFullscreen(){return getPreferences(0).getBoolean("new_year_youtube_fullscreen",false);}
   private boolean youtubeHome(){return activityResumed&&youtubeMode()&&!siteOpen&&!birthdayShowing&&!silenceActive&&gameOverlay==null&&!screenNewsShowing;}
+  private boolean localVideoFocusSuppressed=false;
+  private void configureLocalVideoAudioFocus(){
+    if(video==null||Build.VERSION.SDK_INT<26)return;
+    boolean suppress=youtubeMode();
+    if(suppress==localVideoFocusSuppressed)return;
+    video.setAudioFocusRequest(suppress?AudioManager.AUDIOFOCUS_NONE:AudioManager.AUDIOFOCUS_GAIN);
+    if(suppress){
+      // Drop any focus held by the previously audible VideoView before starting YouTube.
+      AudioManager am=(AudioManager)getSystemService(Context.AUDIO_SERVICE);
+      if(am!=null)am.abandonAudioFocus(null);
+    }
+    localVideoFocusSuppressed=suppress;
+  }
   private void applyLocalVideoVolume(){
     if(currentVideoPlayer==null)return;
     float v=youtubeMode()?0f:getPreferences(0).getInt("video_volume",getPreferences(0).getBoolean("sound",false)?100:0)/100f;
@@ -1567,7 +1583,7 @@ public class MainActivity extends Activity {
   }
   private void resumeYoutubeIfHome(){if(youtubeHome())startYoutube();else syncYoutubePlayback();}
   private void applyYoutubeMode(){
-    stopYoutube();applyLocalVideoVolume();
+    stopYoutube();configureLocalVideoAudioFocus();applyLocalVideoVolume();
     if(youtubeMode()&&screenNewsShowing)finishScreenNews();
     updateVisibility();updateSeasonVisibility();resumeYoutubeIfHome();
   }
