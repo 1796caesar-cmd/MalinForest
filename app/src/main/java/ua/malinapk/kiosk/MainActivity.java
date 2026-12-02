@@ -164,7 +164,7 @@ public class MainActivity extends Activity {
   private String birthdayDetail(Person p){String pos=p.position==null?"":p.position.trim(),dep=p.department==null?"":p.department.trim();return pos.isEmpty()?dep:(dep.isEmpty()?pos:pos+" • "+dep);}
   private String birthdayEntry(Person p,boolean monthly){String first=(monthly?String.format(new Locale("uk","UA"),"%02d.%02d ● ",p.day,p.month):"")+p.name;String detail=birthdayDetail(p);return detail.isEmpty()?first:first+"\n"+detail;}
   private boolean enabled(String key){return getPreferences(0).getBoolean(key,true);}
-  private boolean anyTicker(){return (!youtubeMode()&&enabled("news"))||enabled("facts");}
+  private boolean anyTicker(){return (!youtubeReplacesBackground()&&enabled("news"))||enabled("facts");}
 
   private final Runnable idle=()->{if(siteOpen&&System.currentTimeMillis()-lastTouch>=timeout)showVideo();};
   private final Runnable tick=new Runnable(){@Override public void run(){updateClock();checkSilence();refreshYoutubeMode(false);handler.postDelayed(this,1000);}};
@@ -502,7 +502,7 @@ public class MainActivity extends Activity {
   }
   private void nextCategory(){categoryIndex=(categoryIndex+1)%Math.max(1,activeCategories.size());currentCategory="";tickerViewport.post(this::startTicker);}
   private void rebuildCategories(){
-    activeCategories.clear();if(!youtubeMode()&&enabled("news")&&!cachedNews.trim().isEmpty())activeCategories.add("Лісові новини");
+    activeCategories.clear();if(!youtubeReplacesBackground()&&enabled("news")&&!cachedNews.trim().isEmpty())activeCategories.add("Лісові новини");
     if(enabled("facts"))for(Map.Entry<String,ArrayList<String>> e:facts.entrySet())if(!e.getValue().isEmpty())activeCategories.add(e.getKey());
   }
   // One entry per tick, grouped in the required order. Today's birthdays are excluded from the monthly group.
@@ -573,19 +573,20 @@ public class MainActivity extends Activity {
     // Set the focus policy before showing/opening the local video (including surface recreation).
     configureLocalVideoAudioFocus();
     resumeYoutubeIfHome();
+    if(youtubeReplacesBackground()){video.pause();return;}
     if(playlist.isEmpty()){showEmpty();return;}
     video.setVisibility(View.VISIBLE);empty.setVisibility(View.GONE);
     video.setVideoDimensions(0,0);video.setVideoURI(playlist.get(index%playlist.size()));
     video.setOnPreparedListener(mp->{video.setVideoDimensions(mp.getVideoWidth(),mp.getVideoHeight());
       currentVideoPlayer=mp;applyLocalVideoVolume();
-      if(activityResumed&&!siteOpen&&!screenNewsShowing&&!birthdayShowing&&!silenceActive&&gameOverlay==null){video.start();}});
+      if(activityResumed&&!youtubeReplacesBackground()&&!siteOpen&&!screenNewsShowing&&!birthdayShowing&&!silenceActive&&gameOverlay==null){video.start();}});
   }
   private void playNext(){
-    if(playlist.isEmpty()||siteOpen||birthdayShowing||silenceActive||gameOverlay!=null)return;
+    if(youtubeReplacesBackground()||playlist.isEmpty()||siteOpen||screenNewsShowing||birthdayShowing||silenceActive||gameOverlay!=null)return;
     index=(index+1)%playlist.size();lastPosition=0;
     completedVideosSinceNews++;
     int interval=Math.max(1,Math.min(10,getPreferences(0).getInt("screen_news_interval",3)));
-    if(!youtubeMode()&&getPreferences(0).getBoolean("screen_news_enabled",false)
+    if(!youtubeReplacesBackground()&&getPreferences(0).getBoolean("screen_news_enabled",false)
         &&completedVideosSinceNews>=interval&&!silenceActive&&!birthdayShowing&&gameOverlay==null
         &&!screenNews.isEmpty()){
       showScreenNews();
@@ -623,7 +624,7 @@ public class MainActivity extends Activity {
     top.setBackgroundColor(0x99142A20);
     web.loadUrl("about:blank");web.onResume();
     resumeYoutubeIfHome();
-    if(playlist.isEmpty())showEmpty();else if(lastPosition>0){video.seekTo(lastPosition);video.start();}else playCurrent();
+    if(!youtubeReplacesBackground()){if(playlist.isEmpty())showEmpty();else if(lastPosition>0){video.seekTo(lastPosition);video.start();}else playCurrent();}
   }
   private void scheduleIdle(){handler.removeCallbacks(idle);handler.postDelayed(idle,timeout);}
   @Override public boolean dispatchTouchEvent(android.view.MotionEvent e){
@@ -745,7 +746,7 @@ public class MainActivity extends Activity {
     silencePausedBirthday=false;
     if(gameSound!=null)try{gameSound.start();}catch(Exception ignored){}
     resumeYoutubeIfHome();
-    if(!siteOpen&&!birthdayShowing&&video!=null&&!playlist.isEmpty())try{video.start();}catch(Exception ignored){}
+    if(!youtubeReplacesBackground()&&!siteOpen&&!birthdayShowing&&video!=null&&!playlist.isEmpty())try{video.start();}catch(Exception ignored){}
   }
   private void volumeSettings(){
     LinearLayout layout=new LinearLayout(this);layout.setOrientation(LinearLayout.VERTICAL);
@@ -1544,8 +1545,8 @@ public class MainActivity extends Activity {
         }
         else if(w==2)youtubeDateSettings(false);
         else if(w==3)reloadYoutubeExcel(true);
-        else if(w==4){getPreferences(0).edit().putBoolean("new_year_youtube_audio_only",!youtubeAudioOnly()).apply();syncYoutubePlayback();youtubeSettings();}
-        else if(w==5){getPreferences(0).edit().putBoolean("new_year_youtube_fullscreen",!youtubeFullscreen()).apply();layoutYoutube();syncYoutubePlayback();youtubeSettings();}
+        else if(w==4){getPreferences(0).edit().putBoolean("new_year_youtube_audio_only",!youtubeAudioOnly()).apply();applyYoutubePresentation();youtubeSettings();}
+        else if(w==5){getPreferences(0).edit().putBoolean("new_year_youtube_fullscreen",!youtubeFullscreen()).apply();applyYoutubePresentation();youtubeSettings();}
       }).setNegativeButton("Назад",(d,w)->elementsSettings()).setNeutralButton("Де файл?",(d,w)->{
         new AlertDialog.Builder(this).setTitle(YOUTUBE_EXCEL).setMessage("Покладіть файл у вибрану папку MalinForest поруч з Іменинники.xlsx. Вставляйте повні посилання на окремі відео у стовпець A першого аркуша, по одному на рядок. Список читається лише під час запуску додатка або після натискання Перечитати Excel у меню.")
           .setPositiveButton("Назад",(a,b)->youtubeSettings()).show();
@@ -1553,7 +1554,24 @@ public class MainActivity extends Activity {
   }
   private boolean youtubeAudioOnly(){return getPreferences(0).getBoolean("new_year_youtube_audio_only",false);}
   private boolean youtubeFullscreen(){return getPreferences(0).getBoolean("new_year_youtube_fullscreen",false);}
-  private boolean youtubeHome(){return activityResumed&&youtubeMode()&&!siteOpen&&!birthdayShowing&&!silenceActive&&gameOverlay==null&&!screenNewsShowing;}
+  // Only visible full-screen YouTube replaces the standard background/news cycle.
+  // Audio-only takes precedence over the saved full-screen checkbox.
+  private boolean youtubeReplacesBackground(){return youtubeMode()&&youtubeFullscreen()&&!youtubeAudioOnly();}
+  private boolean youtubeHome(){return activityResumed&&youtubeMode()&&!siteOpen&&!birthdayShowing&&!silenceActive&&gameOverlay==null;}
+  private boolean youtubeBackgroundReplaced=false;
+  private void applyYoutubePresentation(){
+    boolean replace=youtubeReplacesBackground();
+    boolean wasReplaced=youtubeBackgroundReplaced;
+    youtubeBackgroundReplaced=replace;
+    if(replace){
+      if(screenNewsShowing)finishScreenNews();
+      if(video!=null)video.pause();
+    }
+    layoutYoutube();
+    updateVisibility();updateSeasonVisibility();
+    resumeYoutubeIfHome();
+    if(wasReplaced&&!replace&&!siteOpen&&!screenNewsShowing&&!birthdayShowing&&!silenceActive&&gameOverlay==null)playCurrent();
+  }
   private boolean localVideoFocusSuppressed=false;
   private void configureLocalVideoAudioFocus(){
     if(video==null||Build.VERSION.SDK_INT<26)return;
@@ -1584,8 +1602,7 @@ public class MainActivity extends Activity {
   private void resumeYoutubeIfHome(){if(youtubeHome())startYoutube();else syncYoutubePlayback();}
   private void applyYoutubeMode(){
     stopYoutube();configureLocalVideoAudioFocus();applyLocalVideoVolume();
-    if(youtubeMode()&&screenNewsShowing)finishScreenNews();
-    updateVisibility();updateSeasonVisibility();resumeYoutubeIfHome();
+    applyYoutubePresentation();
   }
   private void stopYoutube(){
     WebView old=youtubeWeb;youtubeWeb=null;
@@ -1616,7 +1633,7 @@ public class MainActivity extends Activity {
   private void layoutYoutube(){
     if(youtubeTile==null||youtubeWeb==null)return;
     // Keep one player and playlist. Only move the view when the presentation mode changes.
-    if(youtubeFullscreen()){
+    if(youtubeFullscreen()&&!youtubeAudioOnly()){
       if(youtubeTile.getParent()!=videoLayer){
         if(youtubeEditing)saveYoutubeBounds();
         youtubeEditing=false;
@@ -2182,7 +2199,7 @@ public class MainActivity extends Activity {
   }
 
   private void showScreenNews(){
-    if(youtubeMode()||screenNewsShowing||screenNews.isEmpty())return;
+    if(youtubeReplacesBackground()||screenNewsShowing||screenNews.isEmpty())return;
     ScreenNews selected=null;
     for(ScreenNews item:screenNews)if(!displayedNewsIds.contains(item.id)){selected=item;break;}
     if(selected==null){displayedNewsIds.clear();selected=screenNews.get(0);}
@@ -2196,6 +2213,11 @@ public class MainActivity extends Activity {
     screenNewsPanel.removeAllViews();
     screenNewsPanel.setVisibility(View.VISIBLE);
     screenNewsPanel.bringToFront();
+    if(youtubeTile!=null&&youtubeTile.getParent()==root&&!youtubeAudioOnly()){
+      youtubeTile.bringToFront();
+      if(alertTile!=null)alertTile.bringToFront(); // Preserve the alert map's priority.
+    }
+    resumeYoutubeIfHome();
     screenNewsPanel.setOnClickListener(v->openDisplayedNews());
     updateSeasonVisibility();
     if(gamesButton!=null){
@@ -2726,7 +2748,7 @@ public class MainActivity extends Activity {
   @Override protected void onResume(){super.onResume();immersive();activityResumed=true;
     refreshYoutubeMode(false);
     resumeYoutubeIfHome();
-    if(!silenceActive&&!siteOpen&&!birthdayShowing&&gameOverlay==null&&!screenNewsShowing&&video!=null&&!playlist.isEmpty()&&!video.isPlaying())video.start();}
+    if(!youtubeReplacesBackground()&&!silenceActive&&!siteOpen&&!birthdayShowing&&gameOverlay==null&&!screenNewsShowing&&video!=null&&!playlist.isEmpty()&&!video.isPlaying())video.start();}
   @Override protected void onPause(){activityResumed=false;syncYoutubePlayback();if(video!=null&&video.isPlaying())video.pause();super.onPause();}
   @Override protected void onDestroy(){handler.removeCallbacks(newsPoll);handler.removeCallbacks(closeScreenNews);handler.removeCallbacks(nextNewsPhoto);unregisterUpdateReceiver();dismissUpdateProgress();handler.removeCallbacksAndMessages(null);
     activityResumed=false;endSilence();stopYoutube();handler.removeCallbacks(gameIdle);handler.removeCallbacks(tickerFrame);if(tickerText!=null)tickerText.clearAnimation();if(web!=null)web.destroy();if(alertWeb!=null)alertWeb.destroy();stopBirthdayMusic();stopGameSound();super.onDestroy();}
@@ -2794,7 +2816,7 @@ public class MainActivity extends Activity {
     gameMode=-1;gameTimerLabel=null;gameFinished=false;gameBusy=false;
     if(topPanel!=null)topPanel.setVisibility(View.VISIBLE);
     resumeYoutubeIfHome();
-    if(!siteOpen&&!birthdayShowing&&video!=null&&!playlist.isEmpty())video.start();
+    if(!youtubeReplacesBackground()&&!siteOpen&&!screenNewsShowing&&!birthdayShowing&&!silenceActive&&video!=null&&!playlist.isEmpty())video.start();
   }
   private void gameExitButton(){
     TextView exit=gameButton("Завершити гру",0xDDAC2929);
@@ -3186,7 +3208,7 @@ public class MainActivity extends Activity {
   }
   private void showNextBirthday(){if(youtubeMode()&&silenceActive){handler.postDelayed(this::showNextBirthday,1000);return;}if(siteOpen){stopBirthdayMusic();birthdayShowing=false;applyAlertAppearance();if(birthdayOverlay!=null){root.removeView(birthdayOverlay);birthdayOverlay=null;}updateSeasonVisibility();return;}if(birthdayQueueIndex>=birthdayQueue.size()){
       if(birthdayOverlay!=null){root.removeView(birthdayOverlay);birthdayOverlay=null;}
-      stopBirthdayMusic();birthdayShowing=false;applyAlertAppearance();updateSeasonVisibility();resumeYoutubeIfHome();if(!siteOpen&&!silenceActive&&video!=null&&!playlist.isEmpty())video.start();return;}
+      stopBirthdayMusic();birthdayShowing=false;applyAlertAppearance();updateSeasonVisibility();resumeYoutubeIfHome();if(!youtubeReplacesBackground()&&!siteOpen&&!screenNewsShowing&&!silenceActive&&gameOverlay==null&&video!=null&&!playlist.isEmpty())video.start();return;}
     birthdayShowing=true;syncYoutubePlayback();applyAlertAppearance();updateSeasonVisibility();if(video!=null&&video.isPlaying())video.pause();
     startBirthdayMusic();
     currentBirthdayDeferred=birthdayDeferred.size()>birthdayQueueIndex&&birthdayDeferred.get(birthdayQueueIndex);
