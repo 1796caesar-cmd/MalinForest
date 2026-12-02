@@ -2213,6 +2213,7 @@ public class MainActivity extends Activity {
     screenNewsPanel.removeAllViews();
     screenNewsPanel.setVisibility(View.VISIBLE);
     screenNewsPanel.bringToFront();
+    if(seasonVideoOverlay!=null)seasonVideoOverlay.bringToFront();
     if(youtubeTile!=null&&youtubeTile.getParent()==root&&!youtubeAudioOnly()){
       youtubeTile.bringToFront();
       if(alertTile!=null)alertTile.bringToFront(); // Preserve the alert map's priority.
@@ -2304,7 +2305,7 @@ public class MainActivity extends Activity {
   private void updateSeasonVisibility(){
     if(seasonVideoOverlay==null)return;
     boolean on=getPreferences(0).getBoolean("season_enabled",false);
-    boolean videoVisible=!siteOpen&&!screenNewsShowing&&!birthdayShowing&&!silenceActive&&gameOverlay==null;
+    boolean videoVisible=!siteOpen&&!birthdayShowing&&!silenceActive&&gameOverlay==null;
     seasonVideoOverlay.setVisibility(on&&videoVisible?View.VISIBLE:View.GONE);
     if(birthdayOverlay!=null){
       for(int i=0;i<birthdayOverlay.getChildCount();i++){
