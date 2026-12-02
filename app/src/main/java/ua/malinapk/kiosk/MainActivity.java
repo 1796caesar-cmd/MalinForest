@@ -76,6 +76,7 @@ public class MainActivity extends Activity {
   private WebView web, youtubeWeb;
   private boolean activityResumed=false, youtubeActive=false;
   private FrameLayout youtubeTile;
+  private TextView youtubeHeader, youtubeMoveHandle, youtubeResizeHandle;
   private boolean youtubeEditing=false;
   private TextView prompt, clock, date, newYearCountdown, weather, forecast, empty, tickerText;
   private TextSwitcher holidaySwitcher;
@@ -1529,6 +1530,7 @@ public class MainActivity extends Activity {
     items.add("Період: "+displayYoutubeDate(youtubeStartDate())+" — "+displayYoutubeDate(youtubeEndDate())+"  ›");
     items.add("Перечитати Excel — "+youtubeExcelStatus);
     items.add((youtubeAudioOnly()?"☑  ":"☐  ")+"Лише звук (без відео)");
+    items.add((youtubeFullscreen()?"☑  ":"☐  ")+"На весь екран"+(youtubeAudioOnly()?" (лише звук має пріоритет)":""));
     new AlertDialog.Builder(this).setTitle("Новорічні відео з YouTube")
       .setItems(items.toArray(new String[0]),(d,w)->{
         if(w==0){
@@ -1540,12 +1542,14 @@ public class MainActivity extends Activity {
         else if(w==2)youtubeDateSettings(false);
         else if(w==3)reloadYoutubeExcel(true);
         else if(w==4){getPreferences(0).edit().putBoolean("new_year_youtube_audio_only",!youtubeAudioOnly()).apply();syncYoutubePlayback();youtubeSettings();}
+        else if(w==5){getPreferences(0).edit().putBoolean("new_year_youtube_fullscreen",!youtubeFullscreen()).apply();layoutYoutube();syncYoutubePlayback();youtubeSettings();}
       }).setNegativeButton("Назад",(d,w)->elementsSettings()).setNeutralButton("Де файл?",(d,w)->{
         new AlertDialog.Builder(this).setTitle(YOUTUBE_EXCEL).setMessage("Покладіть файл у вибрану папку MalinForest поруч з Іменинники.xlsx. Вставляйте повні посилання на окремі відео у стовпець A першого аркуша, по одному на рядок. Список читається лише під час запуску додатка або після натискання Перечитати Excel у меню.")
           .setPositiveButton("Назад",(a,b)->youtubeSettings()).show();
       }).show();
   }
   private boolean youtubeAudioOnly(){return getPreferences(0).getBoolean("new_year_youtube_audio_only",false);}
+  private boolean youtubeFullscreen(){return getPreferences(0).getBoolean("new_year_youtube_fullscreen",false);}
   private boolean youtubeHome(){return activityResumed&&youtubeMode()&&!siteOpen&&!birthdayShowing&&!silenceActive&&gameOverlay==null&&!screenNewsShowing;}
   private void applyLocalVideoVolume(){
     if(currentVideoPlayer==null)return;
@@ -1570,12 +1574,13 @@ public class MainActivity extends Activity {
   private void stopYoutube(){
     WebView old=youtubeWeb;youtubeWeb=null;
     if(old!=null){old.stopLoading();if(youtubeTile!=null)youtubeTile.removeView(old);old.destroy();}
-    if(youtubeTile!=null){root.removeView(youtubeTile);youtubeTile=null;}
-    youtubeEditing=false;
+    if(youtubeTile!=null){if(youtubeTile.getParent() instanceof ViewGroup)((ViewGroup)youtubeTile.getParent()).removeView(youtubeTile);youtubeTile=null;}
+    youtubeHeader=null;youtubeMoveHandle=null;youtubeResizeHandle=null;youtubeEditing=false;
   }
   private void saveYoutubeBounds(){
-    if(youtubeTile==null)return;
+    if(youtubeTile==null||youtubeTile.getParent()!=root)return;
     FrameLayout.LayoutParams lp=(FrameLayout.LayoutParams)youtubeTile.getLayoutParams();
+    if(lp.width<=0||lp.height<=0)return;
     float density=getResources().getDisplayMetrics().density;
     getPreferences(0).edit().putInt("youtube_width",Math.round(lp.width/density))
       .putInt("youtube_x",Math.round(lp.leftMargin/density)).putInt("youtube_y",Math.round(lp.topMargin/density)).apply();
@@ -1585,8 +1590,38 @@ public class MainActivity extends Activity {
     int max=Math.max(1,Math.min(maxW,Math.round(Math.max(1,maxH-dp(28))*16f/9f)));
     return Math.max(Math.min(dp(220),max),Math.min(width,max));
   }
+  private FrameLayout.LayoutParams savedYoutubeBounds(){
+    SharedPreferences prefs=getPreferences(0);int w=dp(prefs.getInt("youtube_width",340));
+    FrameLayout.LayoutParams lp=new FrameLayout.LayoutParams(w,youtubeHeight(w),Gravity.TOP|Gravity.LEFT);
+    lp.leftMargin=prefs.contains("youtube_x")?dp(prefs.getInt("youtube_x",12)):Math.max(0,root.getWidth()-w-dp(12));
+    lp.topMargin=dp(prefs.getInt("youtube_y",105));
+    return lp;
+  }
   private void layoutYoutube(){
-    if(youtubeTile==null||root.getWidth()<=0||root.getHeight()<=0)return;
+    if(youtubeTile==null||youtubeWeb==null)return;
+    // Keep one player and playlist. Only move the view when the presentation mode changes.
+    if(youtubeFullscreen()){
+      if(youtubeTile.getParent()!=videoLayer){
+        if(youtubeEditing)saveYoutubeBounds();
+        youtubeEditing=false;
+        if(youtubeTile.getParent() instanceof ViewGroup)((ViewGroup)youtubeTile.getParent()).removeView(youtubeTile);
+        youtubeHeader.setVisibility(View.GONE);youtubeMoveHandle.setVisibility(View.GONE);youtubeResizeHandle.setVisibility(View.GONE);
+        youtubeHeader.setText("🎄 Новорічне відео  ·  утримуйте для зміни");
+        youtubeWeb.setLayoutParams(new FrameLayout.LayoutParams(-1,-1));
+        // Background video -> YouTube -> seasonal effects / touch prompt -> root panels and map.
+        int at=videoLayer.indexOfChild(seasonVideoOverlay);
+        videoLayer.addView(youtubeTile,at>=0?at:videoLayer.getChildCount(),new FrameLayout.LayoutParams(-1,-1));
+      }
+      return;
+    }
+    if(youtubeTile.getParent()!=root){
+      if(youtubeTile.getParent() instanceof ViewGroup)((ViewGroup)youtubeTile.getParent()).removeView(youtubeTile);
+      youtubeHeader.setVisibility(View.VISIBLE);
+      FrameLayout.LayoutParams vp=new FrameLayout.LayoutParams(-1,-1);vp.topMargin=dp(28);youtubeWeb.setLayoutParams(vp);
+      root.addView(youtubeTile,savedYoutubeBounds());
+      if(alertTile!=null)alertTile.bringToFront();
+    }
+    if(root.getWidth()<=0||root.getHeight()<=0)return;
     FrameLayout.LayoutParams lp=(FrameLayout.LayoutParams)youtubeTile.getLayoutParams();
     int w=clampYoutubeWidth(lp.width,root.getWidth(),root.getHeight());
     int h=youtubeHeight(w);
@@ -1604,10 +1639,11 @@ public class MainActivity extends Activity {
     youtubeTile.addView(move,new FrameLayout.LayoutParams(dp(44),dp(44),Gravity.TOP|Gravity.LEFT));move.setVisibility(View.GONE);
     TextView resize=label("↘",24,true);resize.setGravity(Gravity.CENTER);resize.setBackground(bg(0xDD355A48,8));
     youtubeTile.addView(resize,new FrameLayout.LayoutParams(dp(48),dp(48),Gravity.BOTTOM|Gravity.RIGHT));resize.setVisibility(View.GONE);
-    header.setOnLongClickListener(v->{youtubeEditing=!youtubeEditing;move.setVisibility(youtubeEditing?View.VISIBLE:View.GONE);resize.setVisibility(youtubeEditing?View.VISIBLE:View.GONE);
+    youtubeHeader=header;youtubeMoveHandle=move;youtubeResizeHandle=resize;
+    header.setOnLongClickListener(v->{if(youtubeFullscreen())return false;youtubeEditing=!youtubeEditing;move.setVisibility(youtubeEditing?View.VISIBLE:View.GONE);resize.setVisibility(youtubeEditing?View.VISIBLE:View.GONE);
       header.setText(youtubeEditing?"Утримуйте, щоб завершити":"🎄 Новорічне відео  ·  утримуйте для зміни");saveYoutubeBounds();return true;});
     View.OnTouchListener adjust=new View.OnTouchListener(){float sx,sy;int x,y,w;
-      @Override public boolean onTouch(View v,MotionEvent e){if(!youtubeEditing||youtubeTile==null)return false;
+      @Override public boolean onTouch(View v,MotionEvent e){if(!youtubeEditing||youtubeTile==null||youtubeFullscreen())return false;
         FrameLayout.LayoutParams lp=(FrameLayout.LayoutParams)youtubeTile.getLayoutParams();
         if(e.getActionMasked()==MotionEvent.ACTION_DOWN){sx=e.getRawX();sy=e.getRawY();x=lp.leftMargin;y=lp.topMargin;w=lp.width;return true;}
         if(e.getActionMasked()==MotionEvent.ACTION_MOVE){int dx=(int)(e.getRawX()-sx),dy=(int)(e.getRawY()-sy);
@@ -1617,13 +1653,7 @@ public class MainActivity extends Activity {
         if(e.getActionMasked()==MotionEvent.ACTION_UP||e.getActionMasked()==MotionEvent.ACTION_CANCEL)saveYoutubeBounds();return true;
       }};
     move.setOnTouchListener(adjust);resize.setOnTouchListener(adjust);
-    SharedPreferences prefs=getPreferences(0);int w=dp(prefs.getInt("youtube_width",340));
-    FrameLayout.LayoutParams lp=new FrameLayout.LayoutParams(w,youtubeHeight(w),Gravity.TOP|Gravity.LEFT);
-    lp.leftMargin=prefs.contains("youtube_x")?dp(prefs.getInt("youtube_x",12)):Math.max(0,root.getWidth()-w-dp(12));
-    lp.topMargin=dp(prefs.getInt("youtube_y",105));
-    youtubeTile.setVisibility(View.INVISIBLE);root.addView(youtubeTile,lp);
-    // Map remains above the YouTube window where they overlap.
-    if(alertTile!=null)alertTile.bringToFront();
+    youtubeTile.setVisibility(View.INVISIBLE);
     layoutYoutube();
   }
   private void startYoutube(){
