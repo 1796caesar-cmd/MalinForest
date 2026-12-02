@@ -1,0 +1,17 @@
+<!doctype html><html lang="uk"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="referrer" content="strict-origin-when-cross-origin"><style>
+html,body{margin:0;width:100%;height:100%;background:#101a14;color:#fff;font:16px sans-serif}#player{width:100%;height:100%;border:0}#status{display:none;position:absolute;inset:0;align-items:center;justify-content:center;text-align:center;padding:24px;box-sizing:border-box}#status.show{display:flex}body.failed #player{visibility:hidden}
+</style></head><body><div id="player"></div><div id="status" role="status"></div><script>
+var ids=__VIDEO_IDS__, vol=__VOLUME__, idx=0, failures=0, active=false, ready=false, player=null, retry=null, watchdog=null, blocked=false, pending=false, apiScript=null;
+function status(msg){var e=document.getElementById('status');e.textContent=msg;e.className=msg?'show':'';document.body.className=msg?'failed':'';}
+function clearWatch(){clearTimeout(watchdog);watchdog=null;}
+function watch(){clearWatch();if(active&&!blocked)watchdog=setTimeout(function(){if(active&&!blocked)fail();},30000);}
+function volume(v){vol=v;if(ready){player.setVolume(v);if(v===0||!active)player.mute();else player.unMute();}}
+function setActive(on){if(active===on)return;active=on;if(!on){clearWatch();clearTimeout(retry);retry=null;if(ready){player.mute();player.pauseVideo();}return;}if(blocked){if(ready)volume(vol);return;}if(!ready){watch();return;}volume(vol);if(pending){load();return;}player.playVideo();watch();}
+function load(){if(!active||!ready)return;pending=false;blocked=false;status('');volume(vol);player.loadVideoById(ids[idx]);watch();}
+function next(){clearWatch();idx=(idx+1)%ids.length;pending=true;if(active)load();}
+function retryNow(){failures=0;if(!active)return;if(ready)load();else{if(player){try{player.destroy();}catch(e){}player=null;}var e=document.getElementById('player');if(!e){e=document.createElement('div');e.id='player';document.body.insertBefore(e,document.getElementById('status'));}if(window.YT&&YT.Player)onYouTubeIframeAPIReady();else loadApi();watch();}}
+function fail(){clearWatch();if(!active)return;if(ready)player.pauseVideo();failures++;idx=(idx+1)%ids.length;pending=true;if(failures<ids.length&&ready){load();return;}status('Новорічні відео тимчасово недоступні. Повторна спроба через 30 секунд.');clearTimeout(retry);retry=setTimeout(retryNow,30000);}
+function onYouTubeIframeAPIReady(){if(player)return;player=new YT.Player('player',{width:'100%',height:'100%',videoId:ids[idx],playerVars:{autoplay:0,playsinline:1,controls:1,rel:0,origin:location.origin},events:{onReady:function(){ready=true;clearWatch();status('');if(active){if(pending){load();return;}volume(vol);player.playVideo();watch();}else{player.mute();player.pauseVideo();}},onStateChange:function(e){if(e.data===1){if(!active){player.mute();player.pauseVideo();return;}clearWatch();failures=0;blocked=false;status('');}else if(e.data===0){next();}else if(e.data===3&&active)watch();},onError:function(){if(active)fail();else pending=true;},onAutoplayBlocked:function(){blocked=true;clearWatch();status('');}}});}
+function loadApi(){if(apiScript&&apiScript.parentNode)apiScript.parentNode.removeChild(apiScript);apiScript=document.createElement('script');apiScript.src='https://www.youtube.com/iframe_api';apiScript.onerror=function(){if(active)fail();};document.head.appendChild(apiScript);}
+window.setPlaybackActive=setActive;window.setVideoVolume=volume;loadApi();
+</script></body></html>
