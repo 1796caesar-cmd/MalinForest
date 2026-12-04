@@ -50,7 +50,7 @@ public class MainActivity extends Activity {
   private static final String[] NEWS_URLS={"https://www.openforest.org.ua/feed/", "https://www.openforest.org.ua/section/news/feed/"};
   private static final String FOREST_HOME="https://www.openforest.org.ua/";
   private static final String FOREST_NEWS="https://www.openforest.org.ua/section/news/";
-  private static final int NEWS_CACHE_VERSION=9;
+  private static final int NEWS_CACHE_VERSION=10;
   private static final String HOLIDAY_URL="https://daytoday.ua/sogodni/";
   private static final int HOLIDAY_CACHE_VERSION=2;
   private static final int PICK_FOLDER=44, PICK_DATA=45, PICK_NEW_YEAR_FOLDER=46;
@@ -86,6 +86,11 @@ public class MainActivity extends Activity {
   private SeasonOverlayView seasonVideoOverlay;
   private long lastTouch;
   private String cachedNews="";
+  private final ArrayList<ScreenNews> tickerNewsSource=new ArrayList<>();
+  private boolean tickerNewsLoading=false;
+  private String newsFilterDay="";
+  private static final int[] NEWS_PERIODS={1,2,3,6,12,0};
+  private static final String[] NEWS_PERIOD_LABELS={"Останній місяць","Останні 2 місяці","Останні 3 місяці","Останні пів року","Останній рік","За весь час"};
   private static class ScreenNews {
     String id,title,description,image,source,date;
     ScreenNews(String i,String t,String d,String im,String so,String da){
@@ -164,10 +169,10 @@ public class MainActivity extends Activity {
   private String birthdayDetail(Person p){String pos=p.position==null?"":p.position.trim(),dep=p.department==null?"":p.department.trim();return pos.isEmpty()?dep:(dep.isEmpty()?pos:pos+" • "+dep);}
   private String birthdayEntry(Person p,boolean monthly){String first=(monthly?String.format(new Locale("uk","UA"),"%02d.%02d ● ",p.day,p.month):"")+p.name;String detail=birthdayDetail(p);return detail.isEmpty()?first:first+"\n"+detail;}
   private boolean enabled(String key){return getPreferences(0).getBoolean(key,true);}
-  private boolean anyTicker(){return (!youtubeReplacesBackground()&&enabled("news"))||enabled("facts");}
+  private boolean anyTicker(){return (!youtubeReplacesBackground()&&enabled("news")&&!cachedNews.isEmpty())||enabled("facts");}
 
   private final Runnable idle=()->{if(siteOpen&&System.currentTimeMillis()-lastTouch>=timeout)showVideo();};
-  private final Runnable tick=new Runnable(){@Override public void run(){updateClock();checkSilence();refreshYoutubeMode(false);handler.postDelayed(this,1000);}};
+  private final Runnable tick=new Runnable(){@Override public void run(){updateClock();checkSilence();refreshYoutubeMode(false);checkNewsFilterDay();handler.postDelayed(this,1000);}};
   private final Runnable refresh=new Runnable(){@Override public void run(){
     if(folder!=null)loadFolder(folder,false);
     loadWeather();loadNews();loadHolidays();if(dataFolder!=null)loadData();
@@ -253,8 +258,8 @@ public class MainActivity extends Activity {
     tickerText=label("Завантажуємо лісові новини…",17,false);
     tickerText.setSingleLine(true);tickerText.setGravity(Gravity.CENTER_VERTICAL);
     tickerViewport.addView(tickerText,new FrameLayout.LayoutParams(-2,-1));
-    cachedNews=getPreferences(0).getInt("news_cache_version",0)==NEWS_CACHE_VERSION
-      ?getPreferences(0).getString("news_cache",""):"";
+    restoreDatedTickerNews();
+    cachedNews=filteredTickerNews();
     if(!cachedNews.isEmpty())tickerText.setText(cachedNews);
     tickerViewport.post(this::startTicker);
 
@@ -588,7 +593,7 @@ public class MainActivity extends Activity {
     int interval=Math.max(1,Math.min(10,getPreferences(0).getInt("screen_news_interval",3)));
     if(!youtubeReplacesBackground()&&getPreferences(0).getBoolean("screen_news_enabled",false)
         &&completedVideosSinceNews>=interval&&!silenceActive&&!birthdayShowing&&gameOverlay==null
-        &&!screenNews.isEmpty()){
+        &&!eligibleScreenNews().isEmpty()){
       showScreenNews();
     }else playCurrent();
   }
@@ -1722,6 +1727,7 @@ public class MainActivity extends Activity {
       "Час одного фото: "+p.getInt("screen_news_photo_seconds",10)+" с",
       (p.getBoolean("screen_news_games_button",false)?"☑":"☐")+" Кнопка ігор під час новини",
       "Оновити новини зараз",
+      "Період відображення: "+NEWS_PERIOD_LABELS[newsPeriodIndex()],
       "Стан: "+p.getString("screen_news_status","Ще не перевірено")
     };
     new AlertDialog.Builder(this).setTitle("Новини між відео")
@@ -1785,26 +1791,88 @@ public class MainActivity extends Activity {
             gamesButton.setVisibility(enabled("games")&&p.getBoolean("screen_news_games_button",false)?View.VISIBLE:View.GONE);
           screenNewsSettings();
         }else if(which==5){
-          refreshScreenNews();Toast.makeText(this,"Оновлюємо новини…",Toast.LENGTH_SHORT).show();
+          refreshScreenNews();loadNews();Toast.makeText(this,"Оновлюємо новини…",Toast.LENGTH_SHORT).show();
           screenNewsSettings();
+        }else if(which==6){
+          new AlertDialog.Builder(this).setTitle("Період відображення новин")
+            .setSingleChoiceItems(NEWS_PERIOD_LABELS,newsPeriodIndex(),(d,i)->{
+              p.edit().putInt("news_period_months",NEWS_PERIODS[i]).apply();
+              d.dismiss();applyNewsPeriod();loadNews();
+              if(p.getBoolean("screen_news_enabled",false))refreshScreenNews();
+              screenNewsSettings();
+            }).setNegativeButton("Назад",(d,w)->screenNewsSettings()).show();
         }
       }).setNegativeButton("Назад",(d,w)->elementsSettings()).show();
   }
 
-  private String formatNewsDate(String raw){
-    if(raw==null||raw.trim().isEmpty())return "";
-    String[] patterns={"EEE, dd MMM yyyy HH:mm:ss Z", "EEE, dd MMM yyyy HH:mm Z", "dd MMM yyyy HH:mm:ss Z", "yyyy-MM-dd'T'HH:mm:ssXXX", "yyyy-MM-dd HH:mm:ss"};
+  private int newsPeriodIndex(){
+    int months=getPreferences(0).getInt("news_period_months",3);
+    for(int i=0;i<NEWS_PERIODS.length;i++)if(NEWS_PERIODS[i]==months)return i;
+    return 2;
+  }
+  private static TimeZone newsTimeZone(){return TimeZone.getTimeZone("Europe/Kyiv");}
+  private static Date parseNewsDate(String raw){
+    if(raw==null||raw.trim().isEmpty())return null;
+    String value=raw.trim();
+    String[] patterns={"EEE, dd MMM yyyy HH:mm:ss Z","EEE, dd MMM yyyy HH:mm Z","dd MMM yyyy HH:mm:ss Z",
+      "EEE, dd MMM yyyy HH:mm:ss z","yyyy-MM-dd'T'HH:mm:ss.SSSXXX","yyyy-MM-dd'T'HH:mm:ssXXX",
+      "yyyy-MM-dd'T'HH:mm:ssZ","yyyy-MM-dd'T'HH:mm:ss","yyyy-MM-dd HH:mm:ss","yyyy-MM-dd","dd.MM.yyyy","d MMMM yyyy"};
     for(String pattern:patterns)try{
-      java.text.SimpleDateFormat input=new java.text.SimpleDateFormat(pattern,java.util.Locale.ENGLISH);
-      input.setLenient(false);
-      java.util.Date parsed=input.parse(raw.trim());
-      if(parsed!=null){
-        java.text.SimpleDateFormat output=new java.text.SimpleDateFormat("d MMMM yyyy 'року'",new java.util.Locale("uk","UA"));
-        output.setTimeZone(java.util.TimeZone.getTimeZone("Europe/Kyiv"));
-        return output.format(parsed);
+      SimpleDateFormat f=new SimpleDateFormat(pattern,pattern.equals("d MMMM yyyy")?new Locale("uk","UA"):Locale.ENGLISH);
+      f.setTimeZone(newsTimeZone());f.setLenient(false);
+      ParsePosition pos=new ParsePosition(0);Date date=f.parse(value,pos);
+      if(date!=null&&pos.getIndex()==value.length())return date;
+    }catch(Exception ignored){}
+    return null;
+  }
+  private static boolean newsDateInPeriod(String raw,int months,long now){
+    if(months==0)return true;
+    Date date=parseNewsDate(raw);if(date==null)return false;
+    Calendar cutoff=Calendar.getInstance(newsTimeZone());cutoff.setTimeInMillis(now);
+    cutoff.set(Calendar.HOUR_OF_DAY,0);cutoff.set(Calendar.MINUTE,0);cutoff.set(Calendar.SECOND,0);cutoff.set(Calendar.MILLISECOND,0);
+    cutoff.add(Calendar.MONTH,-months);
+    return date.getTime()>=cutoff.getTimeInMillis()&&date.getTime()<=now;
+  }
+  private boolean newsInPeriod(ScreenNews item){return newsDateInPeriod(item.date,NEWS_PERIODS[newsPeriodIndex()],System.currentTimeMillis());}
+  private ArrayList<ScreenNews> eligibleScreenNews(){
+    ArrayList<ScreenNews> result=new ArrayList<>();
+    for(ScreenNews item:screenNews)if(newsInPeriod(item))result.add(item);
+    return result;
+  }
+  private String filteredTickerNews(){
+    ArrayList<String> titles=new ArrayList<>();
+    for(ScreenNews item:tickerNewsSource)if(newsInPeriod(item)){titles.add(item.title);if(titles.size()>=20)break;}
+    return titles.isEmpty()?"":TextUtils.join("     ●     ",titles)+"     ●     ";
+  }
+  private void restoreDatedTickerNews(){
+    if(getPreferences(0).getInt("news_cache_version",0)!=NEWS_CACHE_VERSION)return;
+    try{
+      JSONArray array=new JSONArray(getPreferences(0).getString("news_dated_cache","[]"));
+      for(int i=0;i<array.length();i++){
+        JSONObject item=array.getJSONObject(i);String title=item.optString("title","");
+        if(!title.isEmpty())tickerNewsSource.add(new ScreenNews(title,title,"","","",item.optString("date","")));
       }
     }catch(Exception ignored){}
-    return raw;
+  }
+  private void applyNewsPeriod(){
+    String joined=filteredTickerNews();boolean changed=!cachedNews.equals(joined);
+    cachedNews=joined;pendingNews=null;
+    ArrayList<ScreenNews> eligible=eligibleScreenNews();HashSet<String> ids=new HashSet<>();
+    for(ScreenNews item:eligible)ids.add(item.id);
+    displayedNewsIds.retainAll(ids);
+    if(screenNewsShowing&&!ids.contains(activeScreenNewsUrl))finishScreenNews();
+    if(changed)updateVisibility();
+  }
+  private void checkNewsFilterDay(){
+    Calendar c=Calendar.getInstance(newsTimeZone());
+    String day=c.get(Calendar.YEAR)+"-"+c.get(Calendar.DAY_OF_YEAR);
+    if(!day.equals(newsFilterDay)){newsFilterDay=day;applyNewsPeriod();}
+  }
+  private String formatNewsDate(String raw){
+    Date parsed=parseNewsDate(raw);
+    if(parsed==null)return raw==null?"":raw;
+    SimpleDateFormat output=new SimpleDateFormat("d MMMM yyyy 'року'",new Locale("uk","UA"));
+    output.setTimeZone(newsTimeZone());return output.format(parsed);
   }
 
   private Uri newsBackgroundUri(){
@@ -1956,7 +2024,7 @@ public class MainActivity extends Activity {
   private void prefetchUpcomingNewsPhotos(){
     int count=0;
     for(ScreenNews news:screenNews){
-      if(displayedNewsIds.contains(news.id))continue;
+      if(!newsInPeriod(news)||displayedNewsIds.contains(news.id))continue;
       if(count++>=10)break;
       if(news.id==null||!news.id.startsWith("https://malinapk.net/"))continue;
       newsImageWorkers.execute(()->{
@@ -2097,7 +2165,14 @@ public class MainActivity extends Activity {
             String photo=extractMeta(page,"og:image");
             if(photo.startsWith("/"))photo="https://malinapk.net"+photo;
             if(description.length()>420)description=description.substring(0,417)+"…";
-            fresh.add(new ScreenNews(url,title,description,photo,"MALINAPK.NET",""));
+            String date=extractMeta(page,"article:published_time");
+            if(date.isEmpty())date=extractMeta(page,"datePublished");
+            if(date.isEmpty())date=extractMeta(page,"DC.date.issued");
+            if(date.isEmpty()){
+              Matcher published=Pattern.compile("(?is)\\bdatePublished[\"']?\\s*[:=]\\s*[\"']([^\"']+)[\"']").matcher(page);
+              if(published.find())date=published.group(1);
+            }
+            fresh.add(new ScreenNews(url,title,description,photo,"MALINAPK.NET",date));
           }catch(Exception ignored){}
         }
       }catch(Exception e){error=e.getClass().getSimpleName()+": "+e.getMessage();}
@@ -2108,7 +2183,7 @@ public class MainActivity extends Activity {
           HashSet<String> current=new HashSet<>();
           for(ScreenNews n:fresh)current.add(n.id);
           displayedNewsIds.retainAll(current);
-          prefetchUpcomingNewsPhotos();
+          applyNewsPeriod();prefetchUpcomingNewsPhotos();
         }
         getPreferences(0).edit().putString("screen_news_status",
           fresh.isEmpty()?"Новин не завантажено. "+finalError:"Завантажено новин: "+fresh.size()).apply();
@@ -2199,10 +2274,12 @@ public class MainActivity extends Activity {
   }
 
   private void showScreenNews(){
-    if(youtubeReplacesBackground()||screenNewsShowing||screenNews.isEmpty())return;
+    if(youtubeReplacesBackground()||screenNewsShowing)return;
+    ArrayList<ScreenNews> eligible=eligibleScreenNews();
+    if(eligible.isEmpty())return;
     ScreenNews selected=null;
-    for(ScreenNews item:screenNews)if(!displayedNewsIds.contains(item.id)){selected=item;break;}
-    if(selected==null){displayedNewsIds.clear();selected=screenNews.get(0);}
+    for(ScreenNews item:eligible)if(!displayedNewsIds.contains(item.id)){selected=item;break;}
+    if(selected==null){displayedNewsIds.clear();selected=eligible.get(0);}
     displayedNewsIds.add(selected.id);
     prefetchUpcomingNewsPhotos();
     completedVideosSinceNews=0;
@@ -2617,73 +2694,75 @@ public class MainActivity extends Activity {
     return !t.endsWith("...")&&!t.endsWith("…");
   }
   // WordPress REST API повертає лише записи типу post, а не меню чи кнопки.
-  private ArrayList<String> readForestPosts(String json) throws Exception{
+  private ArrayList<ScreenNews> readForestPosts(String json) throws Exception{
     JSONArray posts=new JSONArray(json);
-    LinkedHashSet<String> result=new LinkedHashSet<>();
+    ArrayList<ScreenNews> result=new ArrayList<>();
     for(int i=0;i<posts.length()&&result.size()<40;i++){
       JSONObject post=posts.optJSONObject(i);
       if(post==null||!"publish".equals(post.optString("status","publish")))continue;
-      JSONObject title=post.optJSONObject("title");
-      if(title==null)continue;
+      JSONObject title=post.optJSONObject("title");if(title==null)continue;
       String heading=plain(title.optString("rendered", ""));
-      if(completeNewsTitle(heading)&&suitableForestNews(heading))result.add(heading);
+      String date=post.optString("date_gmt","");
+      if(!date.isEmpty()&&!date.equals("null"))date+="Z";else date=post.optString("date","");
+      if(completeNewsTitle(heading)&&suitableForestNews(heading))result.add(new ScreenNews(heading,heading,"","","",date));
     }
-    return new ArrayList<>(result);
+    return result;
   }
-  // RSS: використовуємо справжній заголовок, а не правило для новин ТСН.
-  private ArrayList<String> readForestFeed(String xml) throws Exception{
+  private ArrayList<ScreenNews> readForestFeed(String xml) throws Exception{
     XmlPullParser p=XmlPullParserFactory.newInstance().newPullParser();
     p.setInput(new StringReader(xml));
-    LinkedHashSet<String> result=new LinkedHashSet<>();
-    boolean inItem=false;String title="";
+    ArrayList<ScreenNews> result=new ArrayList<>();
+    boolean inItem=false;String title="",date="";
     int event=p.getEventType();
     while(event!=XmlPullParser.END_DOCUMENT&&result.size()<40){
       if(event==XmlPullParser.START_TAG){
         String tag=p.getName();
         if("item".equalsIgnoreCase(tag)||"entry".equalsIgnoreCase(tag)){
-          inItem=true;title="";
+          inItem=true;title="";date="";
         }else if(inItem&&"title".equalsIgnoreCase(tag))title=p.nextText();
+        else if(inItem&&("pubDate".equalsIgnoreCase(tag)||"published".equalsIgnoreCase(tag)||"dc:date".equalsIgnoreCase(tag)))date=p.nextText();
       }else if(event==XmlPullParser.END_TAG&&inItem&&
           ("item".equalsIgnoreCase(p.getName())||"entry".equalsIgnoreCase(p.getName()))){
-        inItem=false;
-        String heading=plain(title).replaceAll("\\s+"," ").trim();
-        if(completeNewsTitle(heading)&&suitableForestNews(heading))result.add(heading);
+        inItem=false;String heading=plain(title).replaceAll("\\s+"," ").trim();
+        if(completeNewsTitle(heading)&&suitableForestNews(heading))result.add(new ScreenNews(heading,heading,"","","",date));
       }
       event=p.next();
     }
-    return new ArrayList<>(result);
+    return result;
   }
-  private void loadNews(){new Thread(()->{
-    LinkedHashSet<String> facts=new LinkedHashSet<>();
-    // RSS містить повні заголовки; він має пріоритет над картками архіву.
-    for(String source:NEWS_URLS){
-      try{for(String item:readForestFeed(fetch(source))){
-        facts.add(item);if(facts.size()>=20)break;
-      }}catch(Exception ignored){}
-      if(facts.size()>=20)break;
-    }
-    // Якщо RSS замало, отримуємо тільки реальні WordPress-публікації.
-    // Довільні HTML-посилання, меню, «Увійти» та «Коментарі» не читаємо.
-    for(int page=1;page<=4&&facts.size()<20;page++){
-      String url="https://www.openforest.org.ua/wp-json/wp/v2/posts?per_page=30&page="+page;
-      try{
-        ArrayList<String> posts=readForestPosts(fetch(url));
-        if(posts.isEmpty())break;
-        for(String item:posts){facts.add(item);if(facts.size()>=20)break;}
-      }catch(Exception ignored){break;}
-    }
-    if(!facts.isEmpty()){
-      String joined=TextUtils.join("     ●     ",facts)+"     ●     ";
-      getPreferences(0).edit().putInt("news_cache_version",NEWS_CACHE_VERSION)
-        .putString("news_cache",joined).apply();
+  private static void addTickerNews(Map<String,ScreenNews> target,ScreenNews item){
+    ScreenNews old=target.get(item.title);
+    if(old==null||(parseNewsDate(old.date)==null&&parseNewsDate(item.date)!=null))target.put(item.title,item);
+  }
+  private void loadNews(){
+    if(tickerNewsLoading)return;tickerNewsLoading=true;
+    new Thread(()->{
+      LinkedHashMap<String,ScreenNews> fresh=new LinkedHashMap<>();
+      for(String source:NEWS_URLS){
+        try{for(ScreenNews item:readForestFeed(fetch(source)))addTickerNews(fresh,item);}catch(Exception ignored){}
+      }
+      // Keep the existing bounded source fetch, not an unbounded historical archive crawl.
+      for(int page=1;page<=4&&fresh.size()<20;page++){
+        try{
+          ArrayList<ScreenNews> posts=readForestPosts(fetch("https://www.openforest.org.ua/wp-json/wp/v2/posts?per_page=30&page="+page));
+          if(posts.isEmpty())break;
+          for(ScreenNews item:posts)addTickerNews(fresh,item);
+        }catch(Exception ignored){break;}
+      }
       runOnUiThread(()->{
-        if(!cachedNews.equals(joined)){cachedNews=joined;pendingNews=null;runOnUiThread(()->updateVisibility());}
+        tickerNewsLoading=false;
+        if(!fresh.isEmpty()){
+          tickerNewsSource.clear();tickerNewsSource.addAll(fresh.values());
+          JSONArray cache=new JSONArray();
+          for(ScreenNews item:tickerNewsSource)try{
+            JSONObject entry=new JSONObject();entry.put("title",item.title);entry.put("date",item.date);cache.put(entry);
+          }catch(Exception ignored){}
+          getPreferences(0).edit().putInt("news_cache_version",NEWS_CACHE_VERSION).putString("news_dated_cache",cache.toString()).apply();
+        }
+        applyNewsPeriod();
       });
-    }else if(cachedNews.isEmpty())runOnUiThread(()->{
-      cachedNews="Лісові новини тимчасово недоступні     ●     ";
-      tickerViewport.post(this::startTicker);
-    });
-  }).start();}
+    }).start();
+  }
   private String plain(String s){
     String cleaned=s.replaceAll("(?is)<script[^>]*>.*?</script>"," ").replaceAll("(?is)<style[^>]*>.*?</style>"," ");
     cleaned=cleaned.replaceAll("(?is)<[^>]+>"," ");
