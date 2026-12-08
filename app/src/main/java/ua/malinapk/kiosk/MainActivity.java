@@ -798,13 +798,18 @@ public class MainActivity extends Activity {
   private static final String[] ALERT_SOURCE_NAMES={
     "Alerts.in.ua — спрощена (рекомендовано)",
     "UkraineAlarm — офіційна карта",
-    "DIMAP.LIVE — карта тривог"
+    "DIMAP.LIVE — повна",
+    "DIMAP.LIVE — Україна (спрощена)",
+    "DIMAP.LIVE — Житомирська область"
   };
   private static final String[] ALERT_SOURCE_URLS={
     "https://alerts.in.ua/lite",
     "https://map.ukrainealarm.com/",
-    "https://dimap.live/"
+    "https://dimap.live/",
+    "https://dimap.live/?clean=1&sound=0&theme=day",
+    "https://dimap.live/?region=zhytomyr&clean=1&auto=1&mask=0&sound=0&theme=day"
   };
+  private static boolean isCleanDimapSource(int source){return source==3||source==4;}
   private int alertSource(){
     android.content.SharedPreferences prefs=getPreferences(0);
     if(!prefs.getBoolean("alert_sources_v2",false)){
@@ -889,6 +894,11 @@ public class MainActivity extends Activity {
     if(url==null)return;
     Uri uri=Uri.parse(url);String host=uri.getHost();
     if(!"https".equals(uri.getScheme()) || !("alerts.in.ua".equals(host)||"map.ukrainealarm.com".equals(host)||"dimap.live".equals(host)||"www.dimap.live".equals(host)))return;
+    // DIMAP clean mode uses the website's own controls and regional framing.
+    if(isCleanDimapSource(alertLoadedSource)&&("dimap.live".equals(host)||"www.dimap.live".equals(host))){
+      if(!alertNativeMute)view.evaluateJavascript(ALERT_MUTE_JS,null);
+      return;
+    }
     String js="(function(){if(document.getElementById('mf-map-clean'))return;"+
       "var st=document.createElement('style');st.id='mf-map-clean';"+
       "st.textContent='header,nav,[role=navigation],.leaflet-control-zoom,.maplibregl-ctrl-zoom-in,.maplibregl-ctrl-zoom-out,.mapboxgl-ctrl-zoom-in,.mapboxgl-ctrl-zoom-out,.maplibregl-ctrl-geolocate,.mapboxgl-ctrl-geolocate,.leaflet-control-locate{display:none!important}';"+
@@ -1028,7 +1038,9 @@ public class MainActivity extends Activity {
   private int alertInterval(){return getPreferences(0).getInt("alert_interval",30);}
   private final Runnable alertRefresh=new Runnable(){@Override public void run(){
     if(alertInterval()>0 && alertWeb!=null && alertTile!=null && alertTile.getVisibility()==View.VISIBLE){
-      alertWeb.reload();handler.postDelayed(this,Math.max(10,alertInterval())*1000L);
+      if(isCleanDimapSource(alertLoadedSource))alertWeb.loadUrl(ALERT_SOURCE_URLS[alertLoadedSource]);
+      else alertWeb.reload();
+      handler.postDelayed(this,Math.max(10,alertInterval())*1000L);
     }
   }};
   private FrameLayout.LayoutParams alertLayout(){
