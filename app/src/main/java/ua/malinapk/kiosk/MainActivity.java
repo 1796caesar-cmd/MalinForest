@@ -3298,6 +3298,25 @@ public class MainActivity extends Activity {
     pp.leftMargin=Math.round(left);pp.topMargin=Math.round(top+(1024f-boxHeight)*scale);
     target.addView(photo,pp);
   }
+  // Підбираємо найбільший шрифт, за якого весь ПІБ поміщається у поле листівки.
+  // Вимірюємо сам TextView з фактичним шрифтом і переносами, без обмеження висоти.
+  private void fitBirthdayName(TextView name,int width,int height,float maxSizePx){
+    name.setMaxLines(Integer.MAX_VALUE);
+    name.setEllipsize(null);
+    name.setIncludeFontPadding(true);
+    int widthSpec=View.MeasureSpec.makeMeasureSpec(width,View.MeasureSpec.EXACTLY);
+    int heightSpec=View.MeasureSpec.makeMeasureSpec(0,View.MeasureSpec.UNSPECIFIED);
+    int lo=1,hi=Math.max(1,(int)Math.floor(maxSizePx)),best=1;
+    while(lo<=hi){
+      int size=lo+(hi-lo)/2;
+      name.setTextSize(android.util.TypedValue.COMPLEX_UNIT_PX,size);
+      name.measure(widthSpec,heightSpec);
+      android.text.Layout layout=name.getLayout();
+      boolean fits=layout!=null&&layout.getLineCount()<=3&&name.getMeasuredHeight()<=height;
+      if(fits){best=size;lo=size+1;}else{hi=size-1;}
+    }
+    name.setTextSize(android.util.TypedValue.COMPLEX_UNIT_PX,best);
+  }
   private void showNextBirthday(){if(youtubeMode()&&silenceActive){handler.postDelayed(this::showNextBirthday,1000);return;}if(siteOpen){stopBirthdayMusic();birthdayShowing=false;applyAlertAppearance();if(birthdayOverlay!=null){root.removeView(birthdayOverlay);birthdayOverlay=null;}updateSeasonVisibility();return;}if(birthdayQueueIndex>=birthdayQueue.size()){
       if(birthdayOverlay!=null){root.removeView(birthdayOverlay);birthdayOverlay=null;}
       stopBirthdayMusic();birthdayShowing=false;applyAlertAppearance();updateSeasonVisibility();resumeYoutubeIfHome();if(!youtubeReplacesBackground()&&!siteOpen&&!screenNewsShowing&&!silenceActive&&gameOverlay==null&&video!=null&&!playlist.isEmpty())video.start();return;}
@@ -3327,16 +3346,18 @@ public class MainActivity extends Activity {
        if(jubilee&&img!=null&&enabled("jubilee_photos"))addJubileePhoto(target,p,scale,left,top);
        // Звичайна листівка: світле поле приблизно x=575..1460, y=390..705.
        // Ювілейна: x=390..1450, y=520..810.
-       int x=jubilee?490:630, y=jubilee?(currentBirthdayDeferred?520:535):470, bw=jubilee?860:770, bh=jubilee?(currentBirthdayDeferred?130:148):130;
+       // Звичайна листівка: використовуємо більшу частину світлого поля;
+       // для відкладеного привітання залишаємо місце під фактичну дату.
+       int x=jubilee?490:590, y=jubilee?(currentBirthdayDeferred?520:535):425;
+       int bw=jubilee?860:830, bh=jubilee?(currentBirthdayDeferred?130:148):(currentBirthdayDeferred?160:250);
        TextView name=label(p.name,28,true);
        name.setBackground(null);
        name.setForeground(null);
-       if(jubilee)name.setIncludeFontPadding(false);
-       name.setTextColor(0xFF51331B);name.setGravity(Gravity.CENTER);name.setMaxLines(2);
-       float base=p.name.length()>35?43:p.name.length()>25?52:62;
-       if(jubilee)base=Math.min(base,currentBirthdayDeferred?52:58);
-       name.setTextSize(android.util.TypedValue.COMPLEX_UNIT_PX,base*scale);
-       FrameLayout.LayoutParams np=new FrameLayout.LayoutParams(Math.round(bw*scale),Math.round(bh*scale));
+       name.setTextColor(0xFF51331B);name.setGravity(Gravity.CENTER);
+       float base=jubilee?(currentBirthdayDeferred?52:58):62;
+       int nameWidth=Math.max(1,Math.round(bw*scale)),nameHeight=Math.max(1,Math.round(bh*scale));
+       fitBirthdayName(name,nameWidth,nameHeight,base*scale);
+       FrameLayout.LayoutParams np=new FrameLayout.LayoutParams(nameWidth,nameHeight);
        np.leftMargin=Math.round(left+x*scale);np.topMargin=Math.round(top+y*scale);
        target.addView(name,np);
        if(currentBirthdayDeferred){
