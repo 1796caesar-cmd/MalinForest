@@ -151,12 +151,11 @@ public class MainActivity extends Activity {
   private int topCursor=0;
   // Manual playback is transient; scheduled playback and settings remain unchanged.
   private static final int MANUAL_NONE=0, MANUAL_BIRTHDAY=1, MANUAL_JUBILEE=2,
-    MANUAL_HOLIDAY=3, MANUAL_SILENCE=4, MANUAL_NEWS=5;
+    MANUAL_SILENCE=3, MANUAL_NEWS=4;
   private int manualMode=MANUAL_NONE, manualIndex=0;
   private FrameLayout manualBar, manualMessage;
   private AlertDialog manualDialog;
   private final ArrayList<ScreenNews> manualNews=new ArrayList<>();
-  private final ArrayList<String> manualHolidays=new ArrayList<>();
   private final Runnable manualIdle=()->finishManual(true);
   private final Runnable nextBirthdayCard=()->showNextBirthday();
   private boolean inManual(){return manualMode!=MANUAL_NONE;}
@@ -1418,7 +1417,7 @@ public class MainActivity extends Activity {
   }
   private void manualSettings(){
     if(silenceActive||inManual())return;
-    String[] options={"Привітання іменинників","Привітання ювілярів","Привітання зі святом","Хвилина мовчання","Показ новин"};
+    String[] options={"Привітання іменинників","Привітання ювілярів","Хвилина мовчання","Показ новин"};
     manualDialog=new AlertDialog.Builder(this).setTitle("Ручний запуск")
       .setItems(options,(d,w)->{manualDialog=null;startManual(w+1);})
       .setNegativeButton("Назад",(d,w)->settings()).create();
@@ -1464,14 +1463,12 @@ public class MainActivity extends Activity {
     syncYoutubePlayback();applyAlertAppearance();updateVisibility();
     if(prompt!=null)prompt.setVisibility(View.GONE);
     if(mode==MANUAL_NEWS){manualNews.clear();manualNews.addAll(eligibleScreenNews());if(manualNews.isEmpty())refreshScreenNews();}
-    if(mode==MANUAL_HOLIDAY){manualHolidays.clear();if(todayKey().equals(holidayDate))manualHolidays.addAll(holidays);}
     renderManual();resetManualIdle();
   }
   private void resetManualIdle(){handler.removeCallbacks(manualIdle);if(inManual())handler.postDelayed(manualIdle,60000L);}
   private int manualCount(){
     if(manualMode==MANUAL_BIRTHDAY||manualMode==MANUAL_JUBILEE)return birthdayQueue.size();
     if(manualMode==MANUAL_NEWS)return manualNews.size();
-    if(manualMode==MANUAL_HOLIDAY)return manualHolidays.size();
     return 0;
   }
   private TextView manualButton(String text,int color){
@@ -1488,8 +1485,8 @@ public class MainActivity extends Activity {
     manualBar.addView(barRow,new FrameLayout.LayoutParams(-1,-1));
     barRow.addView(navigation,new LinearLayout.LayoutParams(0,-1,2));
     if(manualMode==MANUAL_NEWS||manualCount()>1){
-      String previous=manualMode==MANUAL_NEWS?"‹ Попередня новина":manualMode==MANUAL_HOLIDAY?"‹ Попереднє свято":"‹ Попередній";
-      String next=manualMode==MANUAL_NEWS?"Наступна новина ›":manualMode==MANUAL_HOLIDAY?"Наступне свято ›":"Наступний ›";
+      String previous=manualMode==MANUAL_NEWS?"‹ Попередня новина":"‹ Попередній";
+      String next=manualMode==MANUAL_NEWS?"Наступна новина ›":"Наступний ›";
       TextView manualPrevious=manualButton(previous,0xFF32654A),manualNext=manualButton(next,0xFF32654A);
       boolean canNavigate=manualCount()>1;
       manualPrevious.setEnabled(canNavigate);manualNext.setEnabled(canNavigate);
@@ -1525,8 +1522,6 @@ public class MainActivity extends Activity {
       if(screenNewsShowing)finishScreenNews();
       if(manualNews.isEmpty())showManualMessage("ЛІСОВІ НОВИНИ","Очікуємо завантаження новин…");
       else renderScreenNews(manualNews.get(manualIndex));
-    }else if(manualMode==MANUAL_HOLIDAY){
-      showManualMessage("СЬОГОДНІ ВІДЗНАЧАЮТЬ",manualHolidays.isEmpty()?"Немає завантажених свят на сьогодні":manualHolidays.get(manualIndex));
     }else if(manualMode==MANUAL_SILENCE&&!silenceActive)startSilence(todayKey());
     applyAlertAppearance();if(gamesButton!=null)gamesButton.setVisibility(View.GONE);if(bottomPanel!=null)bottomPanel.setVisibility(View.GONE);
     showManualBar();
@@ -1539,7 +1534,7 @@ public class MainActivity extends Activity {
     if(manualMode==MANUAL_SILENCE&&silenceActive)endSilence();
     if(screenNewsShowing)finishScreenNews();
     if(birthdayShowing){if(birthdayOverlay!=null){root.removeView(birthdayOverlay);birthdayOverlay=null;}stopBirthdayMusic();birthdayShowing=false;}
-    manualNews.clear();manualHolidays.clear();manualMode=MANUAL_NONE;
+    manualNews.clear();manualMode=MANUAL_NONE;
     if(prompt!=null)prompt.setVisibility(View.VISIBLE);
     if(resume){updateVisibility();applyAlertAppearance();updateSeasonVisibility();if(activityResumed)playCurrent();}
     else{if(video!=null&&video.isPlaying())video.pause();}
@@ -2403,19 +2398,35 @@ public class MainActivity extends Activity {
     screenNewsText.loadDataWithBaseURL("https://malinapk.net/",html,"text/html","UTF-8",null);
   }
 
+  // Strip the site's trailing publication/age/navigation block, not the article itself.
+  // Shared by the automatic and manual news cards, including the RSS fallback.
+  private static String stripNewsFooter(String content){
+    if(content==null)return "";
+    String text=content.replace('\u00a0',' ').replace('\u202f',' ').trim();
+    String noBackLink=text.replaceFirst("(?iu)\\s*\\[?\\s*(?:[<‹«←]{1,3}\\s*:?\\s*)?повернутися\\s+до\\s+сторінки\\s+[«\"“]?новини[»\"”]?\\s*\\]?(?:\\s*\\(https?://[^)\\r\\n]+\\))?\\s*\\z","").trim();
+    boolean hadBackLink=!noBackLink.equals(text);
+    String publication="\\d{1,2}\\.\\d{1,2}\\.\\d{4}\\s+\\d{1,2}:\\d{2}";
+    String noAge=noBackLink.replaceFirst("(?iu)\\s*(?:"+publication+"\\s*)?давність\\s+новини\\s*:\\s*[^\\r\\n]*\\z","").trim();
+    if(hadBackLink||!noAge.equals(noBackLink)){
+      // Some pages put the timestamp on its own line before the return link.
+      if(noAge.equals(noBackLink))noAge=noAge.replaceFirst("\\s*"+publication+"\\s*\\z","").trim();
+    }
+    return noAge;
+  }
+
   private void loadFullNewsText(ScreenNews item){
     if(item.id==null||!item.id.startsWith("https://malinapk.net/"))return;
     new Thread(()->{
       try{
         String html=fetch(item.id);
         String article=articleContentHtml(html);
-        String content=articleFromStructuredData(html);
-        if(content.length()<160)content=articlePlain(article);
+        String content=stripNewsFooter(articleFromStructuredData(html));
+        if(content.length()<160)content=stripNewsFooter(articlePlain(article));
         // A short RSS teaser must never replace a longer article body.
         if(content.length()<160){
           Matcher main=Pattern.compile("(?is)<main\\b[^>]*>(.*?)</main>").matcher(html);
           if(main.find()){
-            String mainText=articlePlain(main.group(1));
+            String mainText=stripNewsFooter(articlePlain(main.group(1)));
             if(mainText.length()>content.length())content=mainText;
           }
         }
@@ -2509,7 +2520,7 @@ public class MainActivity extends Activity {
     bodyParams.topMargin=dp(20);outer.addView(body,bodyParams);
 
     screenNewsTitle=selected.title;
-    screenNewsBody=selected.description;
+    screenNewsBody=stripNewsFooter(selected.description);
     screenNewsText=new WebView(this);
     screenNewsText.setBackgroundColor(Color.TRANSPARENT);
     screenNewsText.getSettings().setJavaScriptEnabled(false);
@@ -2993,7 +3004,6 @@ public class MainActivity extends Activity {
           if(!todayKey().equals(key))return;
           holidays.clear();holidays.addAll(result);holidayIndex=0;holidayDate=key;
           updateTopRotation();
-          if(manualMode==MANUAL_HOLIDAY&&manualHolidays.isEmpty()){manualHolidays.addAll(holidays);manualIndex=0;renderManual();}
         });
       }else if(holidays.isEmpty())runOnUiThread(()->holidaySwitcher.setCurrentText("Інформація про свята недоступна"));
     }catch(Exception ignored){
