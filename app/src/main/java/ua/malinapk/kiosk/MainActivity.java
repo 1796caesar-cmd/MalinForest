@@ -149,6 +149,18 @@ public class MainActivity extends Activity {
   private TextSwitcher holidayLabel;
   private String currentTopSignature="";
   private int topCursor=0;
+  // Manual playback is transient; scheduled playback and settings remain unchanged.
+  private static final int MANUAL_NONE=0, MANUAL_BIRTHDAY=1, MANUAL_JUBILEE=2,
+    MANUAL_HOLIDAY=3, MANUAL_SILENCE=4, MANUAL_NEWS=5;
+  private int manualMode=MANUAL_NONE, manualIndex=0;
+  private FrameLayout manualBar, manualMessage;
+  private AlertDialog manualDialog;
+  private final ArrayList<ScreenNews> manualNews=new ArrayList<>();
+  private final ArrayList<String> manualHolidays=new ArrayList<>();
+  private final Runnable manualIdle=()->finishManual(true);
+  private final Runnable nextBirthdayCard=()->showNextBirthday();
+  private boolean inManual(){return manualMode!=MANUAL_NONE;}
+  private boolean restoreAfterScheduledSilence=false;
   private FrameLayout birthdayOverlay;
   private boolean birthdayShowing=false;
   private MediaPlayer birthdayMusic, gameSound, currentVideoPlayer, silenceSound;
@@ -542,8 +554,8 @@ public class MainActivity extends Activity {
     topCursor=(topCursor+1)%entries.size();
   }
   private void updateVisibility(){
-    if(bottomPanel!=null)bottomPanel.setVisibility(!siteOpen&&anyTicker()?View.VISIBLE:View.GONE);
-    if(gamesButton!=null)gamesButton.setVisibility(!siteOpen&&enabled("games")?View.VISIBLE:View.GONE);
+    if(bottomPanel!=null)bottomPanel.setVisibility(!inManual()&&!siteOpen&&anyTicker()?View.VISIBLE:View.GONE);
+    if(gamesButton!=null)gamesButton.setVisibility(!inManual()&&!siteOpen&&enabled("games")?View.VISIBLE:View.GONE);
     // Keep the current top item until its scheduled rotation.
     if(tickerViewport!=null){handler.removeCallbacks(tickerFrame);tickerText.clearAnimation();tickerRunning=false;currentCategory="";categoryIndex=0;if(anyTicker())tickerViewport.post(this::startTicker);}
   }
@@ -573,7 +585,7 @@ public class MainActivity extends Activity {
   private void showEmpty(){video.setVisibility(View.GONE);empty.setVisibility(View.VISIBLE);
     empty.setText("Відео ще не додано\n\nУтримуйте верхню панель, щоб вибрати папку Movies/ForestKiosk");}
   private void playCurrent(){
-    if(siteOpen||screenNewsShowing||birthdayShowing||silenceActive||gameOverlay!=null)return;
+    if(inManual()||siteOpen||screenNewsShowing||birthdayShowing||silenceActive||gameOverlay!=null)return;
     // VideoView requests audio focus while opening a URI, even if its volume is zero.
     // Set the focus policy before showing/opening the local video (including surface recreation).
     configureLocalVideoAudioFocus();
@@ -584,10 +596,10 @@ public class MainActivity extends Activity {
     video.setVideoDimensions(0,0);video.setVideoURI(playlist.get(index%playlist.size()));
     video.setOnPreparedListener(mp->{video.setVideoDimensions(mp.getVideoWidth(),mp.getVideoHeight());
       currentVideoPlayer=mp;applyLocalVideoVolume();
-      if(activityResumed&&!youtubeReplacesBackground()&&!siteOpen&&!screenNewsShowing&&!birthdayShowing&&!silenceActive&&gameOverlay==null){video.start();}});
+      if(activityResumed&&!inManual()&&!youtubeReplacesBackground()&&!siteOpen&&!screenNewsShowing&&!birthdayShowing&&!silenceActive&&gameOverlay==null){video.start();}});
   }
   private void playNext(){
-    if(youtubeReplacesBackground()||playlist.isEmpty()||siteOpen||screenNewsShowing||birthdayShowing||silenceActive||gameOverlay!=null)return;
+    if(inManual()||youtubeReplacesBackground()||playlist.isEmpty()||siteOpen||screenNewsShowing||birthdayShowing||silenceActive||gameOverlay!=null)return;
     index=(index+1)%playlist.size();lastPosition=0;
     completedVideosSinceNews++;
     int interval=Math.max(1,Math.min(10,getPreferences(0).getInt("screen_news_interval",3)));
@@ -606,7 +618,7 @@ public class MainActivity extends Activity {
       web.loadUrl(articleUrl);
   }
   private void showSite(){
-    if(siteOpen||birthdayShowing)return;
+    if(inManual()||silenceActive||siteOpen||birthdayShowing)return;
     if(screenNewsShowing){screenNewsShowing=false;handler.removeCallbacks(closeScreenNews);screenNewsPanel.setVisibility(View.GONE);screenNewsPanel.removeAllViews();screenNewsText=null;handler.removeCallbacks(nextNewsPhoto);activeNewsPhotos.clear();activeNewsPhotoView=null;}
     siteOpen=true;syncYoutubePlayback();lastPosition=video.getCurrentPosition();
     if(video.isPlaying())video.pause();videoLayer.setVisibility(View.GONE);
@@ -629,10 +641,11 @@ public class MainActivity extends Activity {
     top.setBackgroundColor(0x99142A20);
     web.loadUrl("about:blank");web.onResume();
     resumeYoutubeIfHome();
-    if(!youtubeReplacesBackground()){if(playlist.isEmpty())showEmpty();else if(lastPosition>0){video.seekTo(lastPosition);video.start();}else playCurrent();}
+    if(!inManual()&&!youtubeReplacesBackground()){if(playlist.isEmpty())showEmpty();else if(lastPosition>0){video.seekTo(lastPosition);video.start();}else playCurrent();}
   }
   private void scheduleIdle(){handler.removeCallbacks(idle);handler.postDelayed(idle,timeout);}
   @Override public boolean dispatchTouchEvent(android.view.MotionEvent e){
+    if(inManual()&&(e.getActionMasked()==MotionEvent.ACTION_DOWN||e.getActionMasked()==MotionEvent.ACTION_UP))resetManualIdle();
     if(siteOpen&&e.getAction()==MotionEvent.ACTION_DOWN){lastTouch=System.currentTimeMillis();scheduleIdle();}
     if(gameOverlay!=null&&e.getAction()==MotionEvent.ACTION_DOWN)gameLastTouch=System.currentTimeMillis();
     return super.dispatchTouchEvent(e);
@@ -706,12 +719,21 @@ public class MainActivity extends Activity {
     int start=Integer.parseInt(parts[0])*60+Integer.parseInt(parts[1]);
     int current=now.get(Calendar.HOUR_OF_DAY)*60+now.get(Calendar.MINUTE);
     boolean within=getPreferences(0).getBoolean("silence_enabled",true)&&current==start;
+    // An actual scheduled minute always preempts a manual preview, including manual silence.
+    if(inManual()){
+      if(within&&!today.equals(lastSilenceDay)){
+        finishManual(false);restoreAfterScheduledSilence=true;startSilence(today);
+      }
+      return;
+    }
     if(silenceActive){if(!within||!today.equals(lastSilenceDay))endSilence();return;}
     if(within&&!today.equals(lastSilenceDay))startSilence(today);
   }
   private void startSilence(String today){
     if(root==null)return;
-    lastSilenceDay=today;silenceActive=true;syncYoutubePlayback();
+    if(manualDialog!=null){manualDialog.dismiss();manualDialog=null;}
+    if(manualMode!=MANUAL_SILENCE)lastSilenceDay=today;
+    silenceActive=true;syncYoutubePlayback();
     if(screenNewsShowing)finishScreenNews();
     updateSeasonVisibility();
     applyAlertAppearance();
@@ -721,13 +743,16 @@ public class MainActivity extends Activity {
     if(gameSound!=null)try{gameSound.pause();}catch(Exception ignored){}
     if(web!=null)web.onPause();
     silenceOverlay=new FrameLayout(this);silenceOverlay.setBackgroundColor(Color.BLACK);
+    if(inManual())silenceOverlay.setClickable(true);
     ImageView image=new ImageView(this);
     Uri customImage=gameFile("silence.png");
     if(customImage!=null)try{image.setImageURI(customImage);}catch(Exception ignored){image.setImageResource(R.drawable.silence_memorial);}
     else image.setImageResource(R.drawable.silence_memorial);
     image.setScaleType(ImageView.ScaleType.FIT_CENTER);
     silenceOverlay.addView(image,new FrameLayout.LayoutParams(-1,-1));
-    root.addView(silenceOverlay,new FrameLayout.LayoutParams(-1,-1));
+    FrameLayout.LayoutParams silenceParams=new FrameLayout.LayoutParams(-1,-1);
+    if(manualMode==MANUAL_SILENCE)silenceParams.bottomMargin=dp(64);
+    root.addView(silenceOverlay,silenceParams);
     if(topPanel!=null){topPanel.setVisibility(View.VISIBLE);topPanel.bringToFront();}
     try{
       Uri customSound=gameFile("silence.mp3");
@@ -747,11 +772,12 @@ public class MainActivity extends Activity {
     if(silenceOverlay!=null){root.removeView(silenceOverlay);silenceOverlay=null;}
     applyAlertAppearance();
     if(web!=null)web.onResume();
+    if(restoreAfterScheduledSilence){restoreAfterScheduledSilence=false;updateVisibility();}
     if(silencePausedBirthday&&birthdayMusic!=null)try{birthdayMusic.start();}catch(Exception ignored){}
     silencePausedBirthday=false;
     if(gameSound!=null)try{gameSound.start();}catch(Exception ignored){}
     resumeYoutubeIfHome();
-    if(!youtubeReplacesBackground()&&!siteOpen&&!birthdayShowing&&video!=null&&!playlist.isEmpty())try{video.start();}catch(Exception ignored){}
+    if(!inManual()&&!youtubeReplacesBackground()&&!siteOpen&&!birthdayShowing&&video!=null&&!playlist.isEmpty())try{video.start();}catch(Exception ignored){}
   }
   private void volumeSettings(){
     LinearLayout layout=new LinearLayout(this);layout.setOrientation(LinearLayout.VERTICAL);
@@ -1100,7 +1126,7 @@ public class MainActivity extends Activity {
   private void applyAlertAppearance(){
     if(alertTile==null)return;
     boolean show=getPreferences(0).getBoolean("alert_visible",true) && (!screenNewsShowing||getPreferences(0).getBoolean("alert_in_news",true));
-    alertTile.setVisibility(show&&!silenceActive&&!siteOpen&&!birthdayShowing&&gameOverlay==null?View.VISIBLE:View.GONE);
+    alertTile.setVisibility(show&&!inManual()&&!silenceActive&&!siteOpen&&!birthdayShowing&&gameOverlay==null?View.VISIBLE:View.GONE);
     String style=getPreferences(0).getString("alert_style","tile");
     int opacity=getPreferences(0).getInt("alert_opacity",50);
     if(style.equals("none")){alertTile.setBackgroundColor(Color.TRANSPARENT);alertTile.setElevation(0);}
@@ -1377,8 +1403,9 @@ public class MainActivity extends Activity {
   }
 
   private void settings(){
+    if(inManual()||silenceActive)return;
     String[] sections={"Файли","Відображення елементів","Розклад та час",
-      "Звуки та відео","Оновлення додатка"};
+      "Звуки та відео","Оновлення додатка","Ручний запуск"};
     new AlertDialog.Builder(this).setTitle("Налаштування MalinForest")
       .setItems(sections,(d,w)->{
         if(w==0)filesSettings();
@@ -1386,7 +1413,136 @@ public class MainActivity extends Activity {
         if(w==2)scheduleSettings();
         if(w==3)mediaSettings();
         if(w==4)updateSettings();
+        if(w==5)manualSettings();
       }).show();
+  }
+  private void manualSettings(){
+    if(silenceActive||inManual())return;
+    String[] options={"Привітання іменинників","Привітання ювілярів","Привітання зі святом","Хвилина мовчання","Показ новин"};
+    manualDialog=new AlertDialog.Builder(this).setTitle("Ручний запуск")
+      .setItems(options,(d,w)->{manualDialog=null;startManual(w+1);})
+      .setNegativeButton("Назад",(d,w)->settings()).create();
+    final AlertDialog dialog=manualDialog;
+    dialog.setOnDismissListener(d->{if(manualDialog==dialog)manualDialog=null;});
+    dialog.show();
+  }
+  private Calendar nextBirthdayDate(Person person){
+    Calendar today=Calendar.getInstance();
+    today.set(Calendar.HOUR_OF_DAY,0);today.set(Calendar.MINUTE,0);today.set(Calendar.SECOND,0);today.set(Calendar.MILLISECOND,0);
+    Calendar date=(Calendar)today.clone();
+    // Feb 29 is observed only in a leap year, matching the existing automatic date rule.
+    for(int year=today.get(Calendar.YEAR);year<=today.get(Calendar.YEAR)+8;year++){
+      date.clear();date.setLenient(false);date.set(year,person.month-1,person.day,0,0,0);
+      try{if(date.getTimeInMillis()>=today.getTimeInMillis())return date;}catch(IllegalArgumentException ignored){}
+    }
+    return null;
+  }
+  private void startManual(int mode){
+    checkSilence();
+    if(silenceActive||inManual())return;
+    if(birthdayShowing||gameOverlay!=null){Toast.makeText(this,"Спочатку завершіть поточний показ",Toast.LENGTH_SHORT).show();return;}
+    // Snapshot the available records; manual navigation never advances the automatic queues.
+    if(mode==MANUAL_BIRTHDAY||mode==MANUAL_JUBILEE){
+      birthdayQueue.clear();birthdayDeferred.clear();
+      long closest=Long.MAX_VALUE;
+      for(Person person:people){
+        Calendar date=nextBirthdayDate(person);if(date==null)continue;
+        int age=date.get(Calendar.YEAR)-person.year;
+        if(mode==MANUAL_JUBILEE&&(age<25||age%5!=0))continue;
+        long when=date.getTimeInMillis();
+        if(when<closest){closest=when;birthdayQueue.clear();}
+        if(when==closest)birthdayQueue.add(person);
+      }
+      if(birthdayQueue.isEmpty()){Toast.makeText(this,"Немає відповідних іменинників у файлі Excel",Toast.LENGTH_LONG).show();return;}
+      Collections.sort(birthdayQueue,(a,b)->a.name.compareToIgnoreCase(b.name));
+      for(Person person:birthdayQueue)birthdayDeferred.add(!todayKey().equals(new SimpleDateFormat("yyyy-MM-dd",Locale.US).format(nextBirthdayDate(person).getTime())));
+    }
+    manualMode=mode;manualIndex=0;
+    if(siteOpen)showVideo();
+    if(screenNewsShowing)finishScreenNews();
+    if(video!=null&&video.isPlaying())video.pause();
+    syncYoutubePlayback();applyAlertAppearance();updateVisibility();
+    if(prompt!=null)prompt.setVisibility(View.GONE);
+    if(mode==MANUAL_NEWS){manualNews.clear();manualNews.addAll(eligibleScreenNews());if(manualNews.isEmpty())refreshScreenNews();}
+    if(mode==MANUAL_HOLIDAY){manualHolidays.clear();if(todayKey().equals(holidayDate))manualHolidays.addAll(holidays);}
+    renderManual();resetManualIdle();
+  }
+  private void resetManualIdle(){handler.removeCallbacks(manualIdle);if(inManual())handler.postDelayed(manualIdle,60000L);}
+  private int manualCount(){
+    if(manualMode==MANUAL_BIRTHDAY||manualMode==MANUAL_JUBILEE)return birthdayQueue.size();
+    if(manualMode==MANUAL_NEWS)return manualNews.size();
+    if(manualMode==MANUAL_HOLIDAY)return manualHolidays.size();
+    return 0;
+  }
+  private TextView manualButton(String text,int color){
+    TextView b=label(text,16,true);b.setGravity(Gravity.CENTER);b.setMaxLines(2);b.setPadding(dp(5),dp(2),dp(5),dp(2));
+    if(Build.VERSION.SDK_INT>=26)b.setAutoSizeTextTypeUniformWithConfiguration(10,16,1,android.util.TypedValue.COMPLEX_UNIT_SP);b.setBackground(bg(color,9));return b;
+  }
+  private void showManualBar(){
+    if(manualBar!=null)root.removeView(manualBar);
+    manualBar=new FrameLayout(this);manualBar.setBackgroundColor(0xE610261B);
+    FrameLayout.LayoutParams bar=new FrameLayout.LayoutParams(-1,dp(64),Gravity.BOTTOM);
+    root.addView(manualBar,bar);
+    LinearLayout navigation=new LinearLayout(this);navigation.setGravity(Gravity.CENTER_VERTICAL);navigation.setPadding(dp(10),0,0,0);
+    LinearLayout barRow=new LinearLayout(this);barRow.setGravity(Gravity.CENTER_VERTICAL);barRow.setPadding(0,0,dp(10),0);
+    manualBar.addView(barRow,new FrameLayout.LayoutParams(-1,-1));
+    barRow.addView(navigation,new LinearLayout.LayoutParams(0,-1,2));
+    if(manualMode==MANUAL_NEWS||manualCount()>1){
+      String previous=manualMode==MANUAL_NEWS?"‹ Попередня новина":manualMode==MANUAL_HOLIDAY?"‹ Попереднє свято":"‹ Попередній";
+      String next=manualMode==MANUAL_NEWS?"Наступна новина ›":manualMode==MANUAL_HOLIDAY?"Наступне свято ›":"Наступний ›";
+      TextView manualPrevious=manualButton(previous,0xFF32654A),manualNext=manualButton(next,0xFF32654A);
+      boolean canNavigate=manualCount()>1;
+      manualPrevious.setEnabled(canNavigate);manualNext.setEnabled(canNavigate);
+      manualPrevious.setAlpha(canNavigate?1f:0.45f);manualNext.setAlpha(canNavigate?1f:0.45f);
+      navigation.addView(manualPrevious,new LinearLayout.LayoutParams(0,dp(48),1));
+      LinearLayout.LayoutParams np=new LinearLayout.LayoutParams(0,dp(48),1);np.leftMargin=dp(8);navigation.addView(manualNext,np);
+      manualPrevious.setOnClickListener(v->moveManual(-1));manualNext.setOnClickListener(v->moveManual(1));
+    }
+    TextView finish=manualButton("Завершити ручний режим",0xFF963D37);
+    LinearLayout.LayoutParams ep=new LinearLayout.LayoutParams(0,dp(48),1);ep.leftMargin=dp(10);barRow.addView(finish,ep);
+    finish.setOnClickListener(v->finishManual(true));manualBar.bringToFront();
+  }
+  private void moveManual(int delta){
+    int count=manualCount();if(!inManual()||count<2)return;
+    manualIndex=(manualIndex+delta+count)%count;renderManual();resetManualIdle();
+  }
+  private void clearManualMessage(){if(manualMessage!=null){root.removeView(manualMessage);manualMessage=null;}}
+  private void showManualMessage(String title,String body){
+    clearManualMessage();manualMessage=new FrameLayout(this);manualMessage.setBackground(bg(0xFF173E2B,0));manualMessage.setClickable(true);
+    FrameLayout.LayoutParams mp=new FrameLayout.LayoutParams(-1,-1);mp.bottomMargin=dp(64);root.addView(manualMessage,mp);
+    LinearLayout column=new LinearLayout(this);column.setOrientation(LinearLayout.VERTICAL);column.setGravity(Gravity.CENTER);column.setPadding(dp(40),dp(90),dp(40),dp(20));
+    manualMessage.addView(column,new FrameLayout.LayoutParams(-1,-1));
+    TextView heading=label(title,24,true);heading.setTextColor(0xFFFFD992);heading.setGravity(Gravity.CENTER);column.addView(heading);
+    TextView message=label(body,40,true);message.setGravity(Gravity.CENTER);message.setPadding(0,dp(22),0,0);column.addView(message);
+    if(topPanel!=null)topPanel.bringToFront();
+  }
+  private void renderManual(){
+    if(!inManual())return;
+    clearManualMessage();
+    if(manualMode==MANUAL_BIRTHDAY||manualMode==MANUAL_JUBILEE){
+      handler.removeCallbacks(nextBirthdayCard);birthdayQueueIndex=manualIndex;showNextBirthday();
+    }else if(manualMode==MANUAL_NEWS){
+      if(screenNewsShowing)finishScreenNews();
+      if(manualNews.isEmpty())showManualMessage("ЛІСОВІ НОВИНИ","Очікуємо завантаження новин…");
+      else renderScreenNews(manualNews.get(manualIndex));
+    }else if(manualMode==MANUAL_HOLIDAY){
+      showManualMessage("СЬОГОДНІ ВІДЗНАЧАЮТЬ",manualHolidays.isEmpty()?"Немає завантажених свят на сьогодні":manualHolidays.get(manualIndex));
+    }else if(manualMode==MANUAL_SILENCE&&!silenceActive)startSilence(todayKey());
+    applyAlertAppearance();if(gamesButton!=null)gamesButton.setVisibility(View.GONE);if(bottomPanel!=null)bottomPanel.setVisibility(View.GONE);
+    showManualBar();
+  }
+  private void finishManual(boolean resume){
+    if(!inManual())return;
+    handler.removeCallbacks(manualIdle);handler.removeCallbacks(nextBirthdayCard);
+    if(manualBar!=null){root.removeView(manualBar);manualBar=null;}
+    clearManualMessage();
+    if(manualMode==MANUAL_SILENCE&&silenceActive)endSilence();
+    if(screenNewsShowing)finishScreenNews();
+    if(birthdayShowing){if(birthdayOverlay!=null){root.removeView(birthdayOverlay);birthdayOverlay=null;}stopBirthdayMusic();birthdayShowing=false;}
+    manualNews.clear();manualHolidays.clear();manualMode=MANUAL_NONE;
+    if(prompt!=null)prompt.setVisibility(View.VISIBLE);
+    if(resume){updateVisibility();applyAlertAppearance();updateSeasonVisibility();if(activityResumed)playCurrent();}
+    else{if(video!=null&&video.isPlaying())video.pause();}
   }
   private void filesSettings(){
     String[] opts={"Вибрати папку з відео","Вибрати папку з файлами (MalinForest)",
@@ -1574,14 +1730,14 @@ public class MainActivity extends Activity {
   // Only visible full-screen YouTube replaces the standard background/news cycle.
   // Audio-only takes precedence over the saved full-screen checkbox.
   private boolean youtubeReplacesBackground(){return youtubeMode()&&youtubeFullscreen()&&!youtubeAudioOnly();}
-  private boolean youtubeHome(){return activityResumed&&youtubeMode()&&!siteOpen&&!birthdayShowing&&!silenceActive&&gameOverlay==null;}
+  private boolean youtubeHome(){return activityResumed&&!inManual()&&youtubeMode()&&!siteOpen&&!birthdayShowing&&!silenceActive&&gameOverlay==null;}
   private boolean youtubeBackgroundReplaced=false;
   private void applyYoutubePresentation(){
     boolean replace=youtubeReplacesBackground();
     boolean wasReplaced=youtubeBackgroundReplaced;
     youtubeBackgroundReplaced=replace;
     if(replace){
-      if(screenNewsShowing)finishScreenNews();
+      if(screenNewsShowing&&!inManual())finishScreenNews();
       if(video!=null)video.pause();
     }
     layoutYoutube();
@@ -1872,7 +2028,7 @@ public class MainActivity extends Activity {
     ArrayList<ScreenNews> eligible=eligibleScreenNews();HashSet<String> ids=new HashSet<>();
     for(ScreenNews item:eligible)ids.add(item.id);
     displayedNewsIds.retainAll(ids);
-    if(screenNewsShowing&&!ids.contains(activeScreenNewsUrl))finishScreenNews();
+    if(screenNewsShowing&&!inManual()&&!ids.contains(activeScreenNewsUrl))finishScreenNews();
     if(changed)updateVisibility();
   }
   private void checkNewsFilterDay(){
@@ -2196,6 +2352,10 @@ public class MainActivity extends Activity {
           for(ScreenNews n:fresh)current.add(n.id);
           displayedNewsIds.retainAll(current);
           applyNewsPeriod();prefetchUpcomingNewsPhotos();
+          if(manualMode==MANUAL_NEWS&&manualNews.isEmpty()){
+            manualNews.addAll(eligibleScreenNews());
+            if(!manualNews.isEmpty()){manualIndex=0;renderManual();}
+          }
         }
         getPreferences(0).edit().putString("screen_news_status",
           fresh.isEmpty()?"Новин не завантажено. "+finalError:"Завантажено новин: "+fresh.size()).apply();
@@ -2274,7 +2434,7 @@ public class MainActivity extends Activity {
         }
         final String full=content.replaceAll("\\n{3,}","\\n\\n").trim();
         runOnUiThread(()->{
-          if(!screenNewsShowing||screenNewsText==null||!item.title.equals(screenNewsTitle))return;
+          if(!screenNewsShowing||screenNewsText==null||!item.id.equals(activeScreenNewsUrl)||!item.title.equals(screenNewsTitle))return;
           if(!full.isEmpty()){
             screenNewsBody=full;
             updateNewsTextFlow();
@@ -2286,7 +2446,7 @@ public class MainActivity extends Activity {
   }
 
   private void showScreenNews(){
-    if(youtubeReplacesBackground()||screenNewsShowing)return;
+    if(inManual()||youtubeReplacesBackground()||screenNewsShowing)return;
     ArrayList<ScreenNews> eligible=eligibleScreenNews();
     if(eligible.isEmpty())return;
     ScreenNews selected=null;
@@ -2295,6 +2455,9 @@ public class MainActivity extends Activity {
     displayedNewsIds.add(selected.id);
     prefetchUpcomingNewsPhotos();
     completedVideosSinceNews=0;
+    renderScreenNews(selected);
+  }
+  private void renderScreenNews(ScreenNews selected){
     screenNewsShowing=true;
     activeScreenNewsUrl=selected.id;
     applyAlertAppearance();
@@ -2303,7 +2466,7 @@ public class MainActivity extends Activity {
     screenNewsPanel.setVisibility(View.VISIBLE);
     screenNewsPanel.bringToFront();
     if(seasonVideoOverlay!=null)seasonVideoOverlay.bringToFront();
-    if(youtubeTile!=null&&youtubeTile.getParent()==root&&!youtubeAudioOnly()){
+    if(!inManual()&&youtubeTile!=null&&youtubeTile.getParent()==root&&!youtubeAudioOnly()){
       youtubeTile.bringToFront();
       if(alertTile!=null)alertTile.bringToFront(); // Preserve the alert map's priority.
     }
@@ -2311,15 +2474,15 @@ public class MainActivity extends Activity {
     screenNewsPanel.setOnClickListener(v->openDisplayedNews());
     updateSeasonVisibility();
     if(gamesButton!=null){
-      gamesButton.setVisibility(enabled("games")&&getPreferences(0).getBoolean("screen_news_games_button",false)?View.VISIBLE:View.GONE);
+      gamesButton.setVisibility(!inManual()&&enabled("games")&&getPreferences(0).getBoolean("screen_news_games_button",false)?View.VISIBLE:View.GONE);
       gamesButton.bringToFront();
     }
-    if(prompt!=null){prompt.setVisibility(View.VISIBLE);prompt.bringToFront();}
+    if(prompt!=null){prompt.setVisibility(inManual()?View.GONE:View.VISIBLE);prompt.bringToFront();}
 
     LinearLayout outer=new LinearLayout(this);
     outer.setOrientation(LinearLayout.VERTICAL);
     outer.setOnClickListener(v->openDisplayedNews());
-    outer.setPadding(dp(35),dp(105),dp(35),dp(65));
+    outer.setPadding(dp(35),dp(105),dp(35),dp(inManual()?85:65));
     Uri bgUri=newsBackgroundUri();
     if(bgUri!=null)try(InputStream in=getContentResolver().openInputStream(bgUri)){
       android.graphics.Bitmap bmp=android.graphics.BitmapFactory.decodeStream(in);
@@ -2373,7 +2536,7 @@ public class MainActivity extends Activity {
     screenNewsPanel.animate().alpha(1f).setDuration(450).start();
     int seconds=Math.max(15,Math.min(300,getPreferences(0).getInt("screen_news_seconds",60)));
     handler.removeCallbacks(closeScreenNews);
-    handler.postDelayed(closeScreenNews,seconds*1000L);
+    if(!inManual())handler.postDelayed(closeScreenNews,seconds*1000L);
   }
   private void finishScreenNews(){
     if(!screenNewsShowing)return;
@@ -2383,10 +2546,12 @@ public class MainActivity extends Activity {
     handler.removeCallbacks(nextNewsPhoto);
     activeNewsPhotos.clear();activeNewsPhotoView=null;
     screenNewsPanel.setVisibility(View.GONE);
+    WebView oldNewsText=screenNewsText;
     screenNewsPanel.removeAllViews();
     screenNewsText=null;
-    if(prompt!=null)prompt.setVisibility(View.VISIBLE);
-    if(gamesButton!=null)gamesButton.setVisibility(enabled("games")?View.VISIBLE:View.GONE);
+    if(inManual()&&oldNewsText!=null)oldNewsText.destroy();
+    if(prompt!=null)prompt.setVisibility(inManual()?View.GONE:View.VISIBLE);
+    if(gamesButton!=null)gamesButton.setVisibility(!inManual()&&enabled("games")?View.VISIBLE:View.GONE);
     updateSeasonVisibility();
     if(!siteOpen&&!birthdayShowing&&!silenceActive&&gameOverlay==null)playCurrent();
   }
@@ -2828,6 +2993,7 @@ public class MainActivity extends Activity {
           if(!todayKey().equals(key))return;
           holidays.clear();holidays.addAll(result);holidayIndex=0;holidayDate=key;
           updateTopRotation();
+          if(manualMode==MANUAL_HOLIDAY&&manualHolidays.isEmpty()){manualHolidays.addAll(holidays);manualIndex=0;renderManual();}
         });
       }else if(holidays.isEmpty())runOnUiThread(()->holidaySwitcher.setCurrentText("Інформація про свята недоступна"));
     }catch(Exception ignored){
@@ -2836,12 +3002,13 @@ public class MainActivity extends Activity {
   }).start();}
   private String degrees(double v){return (v>0?"+":"")+Math.round(v);}
   private String symbol(int code){if(code==0)return "☀";if(code<=3)return "⛅";if(code<=48)return "☁";if(code<=67)return "🌧";if(code<=77)return "❄";return "🌦";}
-  @Override public void onBackPressed(){if(gameOverlay!=null){closeGames();return;}if(siteOpen){if(web.canGoBack()&&!"about:blank".equals(web.getUrl()))web.goBack();else showVideo();}else settings();}
+  @Override public void onBackPressed(){if(inManual()){finishManual(true);return;}if(silenceActive)return;if(gameOverlay!=null){closeGames();return;}if(siteOpen){if(web.canGoBack()&&!"about:blank".equals(web.getUrl()))web.goBack();else showVideo();}else settings();}
   @Override protected void onResume(){super.onResume();immersive();activityResumed=true;
     refreshYoutubeMode(false);
+    if(!inManual()&&!silenceActive&&!screenNewsShowing&&!birthdayShowing&&gameOverlay==null){updateVisibility();applyAlertAppearance();updateSeasonVisibility();}
     resumeYoutubeIfHome();
-    if(!youtubeReplacesBackground()&&!silenceActive&&!siteOpen&&!birthdayShowing&&gameOverlay==null&&!screenNewsShowing&&video!=null&&!playlist.isEmpty()&&!video.isPlaying())video.start();}
-  @Override protected void onPause(){activityResumed=false;syncYoutubePlayback();if(video!=null&&video.isPlaying())video.pause();super.onPause();}
+    if(!inManual()&&!youtubeReplacesBackground()&&!silenceActive&&!siteOpen&&!birthdayShowing&&gameOverlay==null&&!screenNewsShowing&&video!=null&&!playlist.isEmpty()&&!video.isPlaying())video.start();}
+  @Override protected void onPause(){activityResumed=false;if(inManual())finishManual(false);syncYoutubePlayback();if(video!=null&&video.isPlaying())video.pause();super.onPause();}
   @Override protected void onDestroy(){handler.removeCallbacks(newsPoll);handler.removeCallbacks(closeScreenNews);handler.removeCallbacks(nextNewsPhoto);unregisterUpdateReceiver();dismissUpdateProgress();handler.removeCallbacksAndMessages(null);
     activityResumed=false;endSilence();stopYoutube();handler.removeCallbacks(gameIdle);handler.removeCallbacks(tickerFrame);if(tickerText!=null)tickerText.clearAnimation();if(web!=null)web.destroy();if(alertWeb!=null)alertWeb.destroy();stopBirthdayMusic();stopGameSound();super.onDestroy();}
   // Ігри читають картинки з уже вибраної папки MalinForest через SAF.
@@ -2917,6 +3084,7 @@ public class MainActivity extends Activity {
     exit.setOnClickListener(v->closeGames());
   }
   private void openGameMenu(){
+    if(inManual()||silenceActive)return;
     if(siteOpen||birthdayShowing||dataFolder==null){
       if(dataFolder==null)Toast.makeText(this,"Спочатку виберіть папку MalinForest у налаштуваннях",Toast.LENGTH_LONG).show();
       return;
@@ -3206,7 +3374,7 @@ public class MainActivity extends Activity {
       }).show();
   }
   private void checkBirthdays(){
-    if(silenceActive||!enabled("birthdays")||siteOpen||birthdayShowing||dataFolder==null)return;
+    if(inManual()||silenceActive||!enabled("birthdays")||siteOpen||birthdayShowing||dataFolder==null)return;
     Calendar c=Calendar.getInstance();int hour=c.get(Calendar.HOUR_OF_DAY),minute=c.get(Calendar.MINUTE);
     String hhmm=String.format(Locale.US,"%02d:%02d",hour,minute);
     boolean scheduled=parseTimes(birthdayTimes()).contains(hhmm)&&!disabledBirthdayTimes().contains(hhmm);
@@ -3317,17 +3485,20 @@ public class MainActivity extends Activity {
     }
     name.setTextSize(android.util.TypedValue.COMPLEX_UNIT_PX,best);
   }
-  private void showNextBirthday(){if(youtubeMode()&&silenceActive){handler.postDelayed(this::showNextBirthday,1000);return;}if(siteOpen){stopBirthdayMusic();birthdayShowing=false;applyAlertAppearance();if(birthdayOverlay!=null){root.removeView(birthdayOverlay);birthdayOverlay=null;}updateSeasonVisibility();return;}if(birthdayQueueIndex>=birthdayQueue.size()){
+  private void showNextBirthday(){if(youtubeMode()&&silenceActive){handler.postDelayed(nextBirthdayCard,1000);return;}if(siteOpen){stopBirthdayMusic();birthdayShowing=false;applyAlertAppearance();if(birthdayOverlay!=null){root.removeView(birthdayOverlay);birthdayOverlay=null;}updateSeasonVisibility();return;}if(birthdayQueueIndex>=birthdayQueue.size()){
       if(birthdayOverlay!=null){root.removeView(birthdayOverlay);birthdayOverlay=null;}
       stopBirthdayMusic();birthdayShowing=false;applyAlertAppearance();updateSeasonVisibility();resumeYoutubeIfHome();if(!youtubeReplacesBackground()&&!siteOpen&&!screenNewsShowing&&!silenceActive&&gameOverlay==null&&video!=null&&!playlist.isEmpty())video.start();return;}
     birthdayShowing=true;syncYoutubePlayback();applyAlertAppearance();updateSeasonVisibility();if(video!=null&&video.isPlaying())video.pause();
     startBirthdayMusic();
     currentBirthdayDeferred=birthdayDeferred.size()>birthdayQueueIndex&&birthdayDeferred.get(birthdayQueueIndex);
-    Person p=birthdayQueue.get(birthdayQueueIndex++);int age=Calendar.getInstance().get(Calendar.YEAR)-p.year;
+    Person p=birthdayQueue.get(birthdayQueueIndex++);int age=(inManual()?nextBirthdayDate(p).get(Calendar.YEAR):Calendar.getInstance().get(Calendar.YEAR))-p.year;
     boolean jubilee=age>=25&&age%5==0;
     if(birthdayOverlay!=null)root.removeView(birthdayOverlay);
     birthdayOverlay=new FrameLayout(this);birthdayOverlay.setBackgroundColor(Color.BLACK);
-    root.addView(birthdayOverlay,new FrameLayout.LayoutParams(-1,-1));
+    if(inManual())birthdayOverlay.setClickable(true);
+    FrameLayout.LayoutParams cardParams=new FrameLayout.LayoutParams(-1,-1);
+    if(inManual())cardParams.bottomMargin=dp(64);
+    root.addView(birthdayOverlay,cardParams);
     if(topPanel!=null)topPanel.bringToFront();
     Uri img=dataFile(jubilee?"jubilee.png":"birthday.png");
     if(img!=null){try{ImageView view=new ImageView(this);view.setImageURI(img);view.setScaleType(ImageView.ScaleType.FIT_CENTER);
@@ -3384,7 +3555,7 @@ public class MainActivity extends Activity {
          target.addView(ageView,ap);
        }
      });
-    handler.postDelayed(this::showNextBirthday,birthdayDisplaySeconds()*1000L);
+    if(!inManual())handler.postDelayed(nextBirthdayCard,birthdayDisplaySeconds()*1000L);
   }
 
 
