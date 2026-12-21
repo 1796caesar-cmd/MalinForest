@@ -149,6 +149,17 @@ public class MainActivity extends Activity {
   private TextSwitcher holidayLabel;
   private String currentTopSignature="";
   private int topCursor=0;
+  // Manual playback is transient; scheduled playback and settings remain unchanged.
+  private static final int MANUAL_NONE=0, MANUAL_BIRTHDAY=1, MANUAL_JUBILEE=2,
+    MANUAL_SILENCE=3, MANUAL_NEWS=4;
+  private int manualMode=MANUAL_NONE, manualIndex=0;
+  private FrameLayout manualBar, manualMessage;
+  private AlertDialog manualDialog;
+  private final ArrayList<ScreenNews> manualNews=new ArrayList<>();
+  private final Runnable manualIdle=()->finishManual(true);
+  private final Runnable nextBirthdayCard=()->showNextBirthday();
+  private boolean inManual(){return manualMode!=MANUAL_NONE;}
+  private boolean restoreAfterScheduledSilence=false;
   private FrameLayout birthdayOverlay;
   private boolean birthdayShowing=false;
   private MediaPlayer birthdayMusic, gameSound, currentVideoPlayer, silenceSound;
@@ -186,6 +197,169 @@ public class MainActivity extends Activity {
   private int dp(float v){return (int)(v*getResources().getDisplayMetrics().density+.5f);}
   private GradientDrawable bg(int color,int radius){GradientDrawable d=new GradientDrawable();d.setColor(color);d.setCornerRadius(dp(radius));return d;}
   private TextView label(String s,int sp,boolean bold){TextView t=new TextView(this);t.setText(s);t.setTextColor(Color.WHITE);t.setTextSize(sp);if(bold)t.setTypeface(null,Typeface.BOLD);return t;}
+  // Settings presentation only. The activity theme, saved preferences and playback remain intact.
+  private static final int GLASS_TEXT=0xFFF4F5F7, GLASS_MUTED=0xFFD1D4D9, GLASS_ACCENT=0xFF86BAF4;
+  private Context glassContext(){return new ContextThemeWrapper(this,android.R.style.Theme_Material_Dialog_Alert);}
+  private android.content.res.ColorStateList glassStateTint(int checked,int normal){
+    return new android.content.res.ColorStateList(new int[][]{new int[]{android.R.attr.state_checked},new int[]{}},new int[]{checked,normal});
+  }
+  private GradientDrawable glassShape(int color,int radius,int stroke){
+    GradientDrawable shape=bg(color,radius);shape.setStroke(dp(1),stroke);return shape;
+  }
+  private Drawable glassTile(){
+    return new RippleDrawable(android.content.res.ColorStateList.valueOf(0x33FFFFFF),
+      glassShape(0x19FFFFFF,14,0x42FFFFFF),bg(Color.WHITE,14));
+  }
+  private void styleGlassSwitch(Switch toggle){
+    toggle.setThumbTintList(glassStateTint(Color.WHITE,0xFFD4D7DC));
+    toggle.setTrackTintList(glassStateTint(0xFF679CD9,0xFF70757C));
+  }
+  private void styleGlassControls(View view){
+    if(view instanceof TextView){
+      TextView t=(TextView)view;
+      if(t.getCurrentTextColor()!=GLASS_MUTED&&t.getCurrentTextColor()!=GLASS_ACCENT)t.setTextColor(GLASS_TEXT);
+      if(t instanceof EditText)((EditText)t).setHintTextColor(GLASS_MUTED);
+      if(t instanceof CheckedTextView)((CheckedTextView)t).setCheckMarkTintList(glassStateTint(GLASS_ACCENT,GLASS_MUTED));
+      if(t instanceof Switch)styleGlassSwitch((Switch)t);
+      else if(t instanceof CompoundButton)((CompoundButton)t).setButtonTintList(glassStateTint(GLASS_ACCENT,GLASS_MUTED));
+      else if(t instanceof Button){t.setAllCaps(false);t.setTextColor(GLASS_ACCENT);}
+    }
+    if(view instanceof SeekBar){
+      SeekBar seek=(SeekBar)view;
+      seek.setThumbTintList(android.content.res.ColorStateList.valueOf(GLASS_ACCENT));
+      seek.setProgressTintList(android.content.res.ColorStateList.valueOf(GLASS_ACCENT));
+      seek.setProgressBackgroundTintList(android.content.res.ColorStateList.valueOf(0xFF777C84));
+    }
+    if(view instanceof NumberPicker&&Build.VERSION.SDK_INT>=29)((NumberPicker)view).setTextColor(GLASS_TEXT);
+    if(view instanceof ViewGroup){ViewGroup group=(ViewGroup)view;
+      for(int i=0;i<group.getChildCount();i++)styleGlassControls(group.getChildAt(i));
+    }
+  }
+  private void styleGlassWindow(Dialog dialog,boolean wide){
+    Window w=dialog.getWindow();if(w==null)return;
+    boolean blur=false;
+    if(Build.VERSION.SDK_INT>=31){
+      try{WindowManager wm=(WindowManager)getSystemService(Context.WINDOW_SERVICE);blur=wm!=null&&wm.isCrossWindowBlurEnabled();
+        if(blur){w.setBackgroundBlurRadius(dp(22));w.addFlags(WindowManager.LayoutParams.FLAG_BLUR_BEHIND);
+          WindowManager.LayoutParams params=w.getAttributes();params.setBlurBehindRadius(dp(10));w.setAttributes(params);}
+      }catch(Exception ignored){blur=false;}
+    }
+    // On devices without system window blur, retain a darker translucent surface for legibility.
+    w.setBackgroundDrawable(glassShape(blur?0xB83B3D42:0xD93B3D42,24,0x68FFFFFF));
+    w.addFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND);w.setDimAmount(0.32f);
+    w.setWindowAnimations(android.R.style.Animation_Dialog);
+    int width=Math.min(dp(wide?940:680),Math.max(dp(200),getResources().getDisplayMetrics().widthPixels-dp(36)));
+    w.setLayout(width,WindowManager.LayoutParams.WRAP_CONTENT);
+  }
+  private <T extends Dialog> T showGlass(T dialog,boolean wide){
+    dialog.show();styleGlassWindow(dialog,wide);
+    if(dialog instanceof AlertDialog){
+      AlertDialog alert=(AlertDialog)dialog;
+      ListView list=alert.getListView();
+      if(list!=null){list.setDivider(null);list.setPadding(dp(14),dp(4),dp(14),dp(8));list.setClipToPadding(false);}
+      // Custom forms were originally created using the light activity context.
+      // Recolor their existing controls instead of replacing their listeners or state.
+      styleGlassControls(alert.getWindow().getDecorView());
+      for(int which:new int[]{AlertDialog.BUTTON_POSITIVE,AlertDialog.BUTTON_NEGATIVE,AlertDialog.BUTTON_NEUTRAL}){
+        Button button=alert.getButton(which);if(button!=null){button.setAllCaps(false);button.setTextColor(GLASS_ACCENT);button.setMinHeight(dp(48));}
+      }
+    }
+    return dialog;
+  }
+  private void showGlassPicker(Dialog picker){picker.show();styleGlassWindow(picker,false);}
+  // The same native AlertDialog callbacks are retained for every settings submenu.
+  private final class GlassBuilder extends AlertDialog.Builder{
+    GlassBuilder(){super(MainActivity.this.glassContext());}
+    @Override public AlertDialog.Builder setItems(CharSequence[] items,DialogInterface.OnClickListener listener){
+      return super.setAdapter(new GlassRows(items),listener);
+    }
+    @Override public AlertDialog show(){return showGlass(create(),false);}
+  }
+  private final class GlassRows extends BaseAdapter{
+    private final CharSequence[] items;
+    GlassRows(CharSequence[] items){this.items=items;}
+    @Override public int getCount(){return items.length;}
+    @Override public Object getItem(int position){return items[position];}
+    @Override public long getItemId(int position){return position;}
+    @Override public View getView(int position,View convertView,ViewGroup parent){
+      String text=String.valueOf(items[position]);
+      boolean checked=text.startsWith("☑"),toggle=checked||text.startsWith("☐");
+      boolean sub=text.trim().endsWith("›");
+      if(toggle)text=text.substring(1).trim();
+      if(sub)text=text.substring(0,text.lastIndexOf('›')).trim();
+      LinearLayout outer=new LinearLayout(glassContext());outer.setOrientation(LinearLayout.VERTICAL);outer.setPadding(0,dp(3),0,dp(3));
+      outer.setDescendantFocusability(ViewGroup.FOCUS_BLOCK_DESCENDANTS);
+      LinearLayout row=new LinearLayout(glassContext());row.setGravity(Gravity.CENTER_VERTICAL);row.setMinimumHeight(dp(56));
+      row.setPadding(dp(16),dp(10),dp(14),dp(10));row.setBackground(glassTile());
+      outer.addView(row,new LinearLayout.LayoutParams(-1,-2));
+      TextView title=label(text,16,false);title.setTextColor(GLASS_TEXT);row.addView(title,new LinearLayout.LayoutParams(0,-2,1));
+      if(toggle){Switch mark=new Switch(glassContext());mark.setChecked(checked);styleGlassSwitch(mark);
+        mark.setClickable(false);mark.setFocusable(false);mark.setLongClickable(false);mark.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        row.addView(mark,new LinearLayout.LayoutParams(-2,-2));}
+      if(sub||!toggle){TextView arrow=label("›",25,false);arrow.setTextColor(GLASS_MUTED);arrow.setGravity(Gravity.CENTER);
+        row.addView(arrow,new LinearLayout.LayoutParams(dp(28),-2));}
+      outer.setContentDescription(text+(toggle?(checked?", увімкнено":", вимкнено"):""));
+      return outer;
+    }
+  }
+  private interface GlassSelection{void accept(int index);}
+  private View glassGrid(String[] names,String[] details,int[] icons,boolean manual,GlassSelection selected){
+    ScrollView scroll=new ScrollView(glassContext());scroll.setFillViewport(false);
+    LinearLayout column=new LinearLayout(glassContext());column.setOrientation(LinearLayout.VERTICAL);column.setPadding(dp(12),dp(6),dp(12),dp(12));
+    scroll.addView(column,new ScrollView.LayoutParams(-1,-2));
+    int widthDp=getResources().getConfiguration().screenWidthDp;
+    int columns=manual?(widthDp>=480?2:1):(widthDp>=740?3:widthDp>=480?2:1);
+    for(int offset=0;offset<names.length;offset+=columns){
+      LinearLayout row=new LinearLayout(glassContext());row.setOrientation(LinearLayout.HORIZONTAL);
+      column.addView(row,new LinearLayout.LayoutParams(-1,-2));
+      for(int col=0;col<columns;col++){
+        int i=offset+col;LinearLayout.LayoutParams tileParams=new LinearLayout.LayoutParams(0,-1,1);tileParams.setMargins(dp(5),dp(5),dp(5),dp(5));
+        if(i>=names.length){row.addView(new View(this),tileParams);continue;}
+        LinearLayout tile=new LinearLayout(glassContext());tile.setOrientation(LinearLayout.VERTICAL);tile.setGravity(manual?Gravity.CENTER:Gravity.START);
+        tile.setPadding(dp(14),dp(14),dp(14),dp(14));tile.setBackground(glassTile());tile.setElevation(dp(2));tile.setMinimumHeight(dp(manual?136:130));
+        SettingsIcon icon=new SettingsIcon(icons[i]);tile.addView(icon,new LinearLayout.LayoutParams(dp(37),dp(37)));
+        TextView name=label(names[i],18,true);name.setGravity(manual?Gravity.CENTER:Gravity.START);name.setPadding(0,dp(9),0,dp(5));tile.addView(name,new LinearLayout.LayoutParams(-1,-2));
+        TextView detail=label(details[i],13,false);detail.setTextColor(GLASS_MUTED);detail.setGravity(manual?Gravity.CENTER:Gravity.START);tile.addView(detail,new LinearLayout.LayoutParams(-1,-2));
+        tile.setFocusable(true);tile.setOnClickListener(v->selected.accept(i));row.addView(tile,tileParams);
+      }
+    }
+    TextView footer=label(manual?"Автоматичне завершення після 1 хв бездіяльності":"ДП «Малинський лісгосп АПК»  •  MalinForest",13,false);
+    footer.setTextColor(GLASS_MUTED);footer.setGravity(Gravity.CENTER);footer.setPadding(dp(4),dp(12),dp(4),dp(2));column.addView(footer,new LinearLayout.LayoutParams(-1,-2));
+    return scroll;
+  }
+  private final class SettingsIcon extends View{
+    private final int type;private final Paint paint=new Paint(Paint.ANTI_ALIAS_FLAG);
+    SettingsIcon(int type){super(MainActivity.this);this.type=type;setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);}
+    private void lines(Canvas c,float... points){Path p=new Path();p.moveTo(points[0],points[1]);for(int i=2;i<points.length;i+=2)p.lineTo(points[i],points[i+1]);c.drawPath(p,paint);}
+    @Override protected void onDraw(Canvas c){super.onDraw(c);c.save();c.scale(getWidth()/32f,getHeight()/32f);
+      paint.setColor(GLASS_TEXT);paint.setStyle(Paint.Style.STROKE);paint.setStrokeWidth(1.8f);paint.setStrokeCap(Paint.Cap.ROUND);paint.setStrokeJoin(Paint.Join.ROUND);
+      switch(type){
+        case 0: lines(c,3,24,3,7,13,7,16,10,28,10,28,13);lines(c,3,24,8,14,30,14,26,26,3,26,3,24);break;
+        case 1: c.drawRoundRect(3,5,29,23,2,2,paint);lines(c,16,23,16,28);lines(c,10,28,22,28);break;
+        case 2: c.drawRoundRect(4,6,28,28,3,3,paint);lines(c,4,12,28,12);lines(c,10,3,10,9);lines(c,22,3,22,9);lines(c,16,16,16,21,20,23);break;
+        case 3: lines(c,12,24,12,7,26,4,26,21);lines(c,12,12,26,9);c.drawOval(4,20,12,27,paint);c.drawOval(18,17,26,24,paint);break;
+        case 4: c.drawCircle(16,16,13,paint);lines(c,13,10,23,16,13,22,13,10);break;
+        case 5: lines(c,16,3,16,21);lines(c,9,14,16,21,23,14);lines(c,4,22,4,28,28,28,28,22);break;
+        case 6: c.drawRoundRect(4,15,28,28,2,2,paint);lines(c,4,20,10,23,16,20,22,23,28,20);for(int x:new int[]{9,16,23}){lines(c,x,15,x,9);lines(c,x,6,x+1,4);}break;
+        case 7: c.drawRect(5,14,27,28,paint);c.drawRect(3,9,29,14,paint);lines(c,16,9,16,28);c.drawOval(7,3,16,9,paint);c.drawOval(16,3,25,9,paint);break;
+        case 8: c.drawRoundRect(12,15,20,28,1,1,paint);Path flame=new Path();flame.moveTo(16,14);flame.cubicTo(9,10,17,7,17,3);flame.cubicTo(24,10,20,14,16,14);c.drawPath(flame,paint);lines(c,8,29,24,29);break;
+        default:c.drawRoundRect(4,4,28,28,2,2,paint);c.drawRect(8,8,14,15,paint);lines(c,18,8,24,8);lines(c,18,12,24,12);lines(c,8,19,24,19);lines(c,8,23,24,23);break;
+      }c.restore();
+    }
+  }
+  private void setTouchPromptVisible(boolean visible){
+    if(prompt==null)return;
+    if(!visible||inManual()){
+      prompt.clearAnimation();prompt.setVisibility(View.GONE);return;
+    }
+    prompt.setVisibility(View.VISIBLE);
+    if(prompt.getAnimation()==null){
+      TranslateAnimation bounce=new TranslateAnimation(0,0,0,-dp(7));
+      bounce.setDuration(650);bounce.setRepeatCount(Animation.INFINITE);
+      bounce.setRepeatMode(Animation.REVERSE);bounce.setInterpolator(new AccelerateDecelerateInterpolator());
+      prompt.startAnimation(bounce);
+    }
+  }
   private String todayKey(){return new SimpleDateFormat("yyyy-MM-dd",Locale.US).format(new Date());}
 
   @Override public void onCreate(Bundle state){
@@ -236,10 +410,7 @@ public class MainActivity extends Activity {
     prompt.setBackground(bg(0xCC0A2017,14));
     FrameLayout.LayoutParams pp=new FrameLayout.LayoutParams(-2,-2,Gravity.BOTTOM|Gravity.CENTER_HORIZONTAL);
     pp.setMargins(dp(15),0,dp(15),dp(68));videoLayer.addView(prompt,pp);
-    TranslateAnimation bounce=new TranslateAnimation(0,0,0,-dp(7));
-    bounce.setDuration(650);bounce.setRepeatCount(Animation.INFINITE);
-    bounce.setRepeatMode(Animation.REVERSE);bounce.setInterpolator(new AccelerateDecelerateInterpolator());
-    prompt.startAnimation(bounce);
+    setTouchPromptVisible(true);
 
     // Нижня панель поверх повноекранного відео.
     bottomPanel=new FrameLayout(this);bottomPanel.setBackgroundColor(0x99142A20);
@@ -379,13 +550,13 @@ public class MainActivity extends Activity {
     String[] names={"Дуже повільно","Повільно","Середня","Швидко","Дуже швидко"};
     LinearLayout box=new LinearLayout(this);box.setOrientation(LinearLayout.VERTICAL);box.setPadding(dp(22),dp(14),dp(22),dp(8));
     TextView value=new TextView(this);value.setTextSize(18);value.setGravity(Gravity.CENTER);box.addView(value);
-    SeekBar slider=new SeekBar(this);slider.setMax(4);slider.setProgress(Math.max(0,Math.min(4,prefs.getInt("ticker_speed",2))));box.addView(slider);
+    SeekBar slider=new SeekBar(glassContext());slider.setMax(4);slider.setProgress(Math.max(0,Math.min(4,prefs.getInt("ticker_speed",2))));box.addView(slider);
     value.setText(names[slider.getProgress()]);
     slider.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener(){
       public void onProgressChanged(SeekBar b,int v,boolean user){value.setText(names[v]);if(user)prefs.edit().putInt("ticker_speed",v).apply();}
       public void onStartTrackingTouch(SeekBar b){}public void onStopTrackingTouch(SeekBar b){}
     });
-    new AlertDialog.Builder(this).setTitle("Швидкість стрічки").setView(box)
+    new GlassBuilder().setTitle("Швидкість стрічки").setView(box)
       .setPositiveButton("Зберегти",(d,w)->prefs.edit().putInt("ticker_speed",slider.getProgress()).apply())
       .setNegativeButton("Назад",(d,w)->elementsSettings()).show();
   }
@@ -542,8 +713,8 @@ public class MainActivity extends Activity {
     topCursor=(topCursor+1)%entries.size();
   }
   private void updateVisibility(){
-    if(bottomPanel!=null)bottomPanel.setVisibility(!siteOpen&&anyTicker()?View.VISIBLE:View.GONE);
-    if(gamesButton!=null)gamesButton.setVisibility(!siteOpen&&enabled("games")?View.VISIBLE:View.GONE);
+    if(bottomPanel!=null)bottomPanel.setVisibility(!inManual()&&!siteOpen&&anyTicker()?View.VISIBLE:View.GONE);
+    if(gamesButton!=null)gamesButton.setVisibility(!inManual()&&!siteOpen&&enabled("games")?View.VISIBLE:View.GONE);
     // Keep the current top item until its scheduled rotation.
     if(tickerViewport!=null){handler.removeCallbacks(tickerFrame);tickerText.clearAnimation();tickerRunning=false;currentCategory="";categoryIndex=0;if(anyTicker())tickerViewport.post(this::startTicker);}
   }
@@ -573,7 +744,7 @@ public class MainActivity extends Activity {
   private void showEmpty(){video.setVisibility(View.GONE);empty.setVisibility(View.VISIBLE);
     empty.setText("Відео ще не додано\n\nУтримуйте верхню панель, щоб вибрати папку Movies/ForestKiosk");}
   private void playCurrent(){
-    if(siteOpen||screenNewsShowing||birthdayShowing||silenceActive||gameOverlay!=null)return;
+    if(inManual()||siteOpen||screenNewsShowing||birthdayShowing||silenceActive||gameOverlay!=null)return;
     // VideoView requests audio focus while opening a URI, even if its volume is zero.
     // Set the focus policy before showing/opening the local video (including surface recreation).
     configureLocalVideoAudioFocus();
@@ -584,10 +755,10 @@ public class MainActivity extends Activity {
     video.setVideoDimensions(0,0);video.setVideoURI(playlist.get(index%playlist.size()));
     video.setOnPreparedListener(mp->{video.setVideoDimensions(mp.getVideoWidth(),mp.getVideoHeight());
       currentVideoPlayer=mp;applyLocalVideoVolume();
-      if(activityResumed&&!youtubeReplacesBackground()&&!siteOpen&&!screenNewsShowing&&!birthdayShowing&&!silenceActive&&gameOverlay==null){video.start();}});
+      if(activityResumed&&!inManual()&&!youtubeReplacesBackground()&&!siteOpen&&!screenNewsShowing&&!birthdayShowing&&!silenceActive&&gameOverlay==null){video.start();}});
   }
   private void playNext(){
-    if(youtubeReplacesBackground()||playlist.isEmpty()||siteOpen||screenNewsShowing||birthdayShowing||silenceActive||gameOverlay!=null)return;
+    if(inManual()||youtubeReplacesBackground()||playlist.isEmpty()||siteOpen||screenNewsShowing||birthdayShowing||silenceActive||gameOverlay!=null)return;
     index=(index+1)%playlist.size();lastPosition=0;
     completedVideosSinceNews++;
     int interval=Math.max(1,Math.min(10,getPreferences(0).getInt("screen_news_interval",3)));
@@ -606,7 +777,7 @@ public class MainActivity extends Activity {
       web.loadUrl(articleUrl);
   }
   private void showSite(){
-    if(siteOpen||birthdayShowing)return;
+    if(inManual()||silenceActive||siteOpen||birthdayShowing)return;
     if(screenNewsShowing){screenNewsShowing=false;handler.removeCallbacks(closeScreenNews);screenNewsPanel.setVisibility(View.GONE);screenNewsPanel.removeAllViews();screenNewsText=null;handler.removeCallbacks(nextNewsPhoto);activeNewsPhotos.clear();activeNewsPhotoView=null;}
     siteOpen=true;syncYoutubePlayback();lastPosition=video.getCurrentPosition();
     if(video.isPlaying())video.pause();videoLayer.setVisibility(View.GONE);
@@ -629,10 +800,11 @@ public class MainActivity extends Activity {
     top.setBackgroundColor(0x99142A20);
     web.loadUrl("about:blank");web.onResume();
     resumeYoutubeIfHome();
-    if(!youtubeReplacesBackground()){if(playlist.isEmpty())showEmpty();else if(lastPosition>0){video.seekTo(lastPosition);video.start();}else playCurrent();}
+    if(!inManual()&&!youtubeReplacesBackground()){if(playlist.isEmpty())showEmpty();else if(lastPosition>0){video.seekTo(lastPosition);video.start();}else playCurrent();}
   }
   private void scheduleIdle(){handler.removeCallbacks(idle);handler.postDelayed(idle,timeout);}
   @Override public boolean dispatchTouchEvent(android.view.MotionEvent e){
+    if(inManual()&&(e.getActionMasked()==MotionEvent.ACTION_DOWN||e.getActionMasked()==MotionEvent.ACTION_UP))resetManualIdle();
     if(siteOpen&&e.getAction()==MotionEvent.ACTION_DOWN){lastTouch=System.currentTimeMillis();scheduleIdle();}
     if(gameOverlay!=null&&e.getAction()==MotionEvent.ACTION_DOWN)gameLastTouch=System.currentTimeMillis();
     return super.dispatchTouchEvent(e);
@@ -644,7 +816,7 @@ public class MainActivity extends Activity {
     String[] labels={"Кнопка інтерактивних ігор","Іменинники", "Фото на ДН", "Фото на ювілей", "Свята", "Онлайн-новини", "Факти з Excel"};
     String[] keys={"games","birthdays","birthday_photos","jubilee_photos","holidays","news","facts"};
     boolean[] values=new boolean[keys.length];for(int i=0;i<keys.length;i++)values[i]=enabled(keys[i]);
-    new AlertDialog.Builder(this).setTitle("Відображення елементів")
+    new GlassBuilder().setTitle("Відображення елементів")
       .setMultiChoiceItems(labels,values,(d,i,checked)->{getPreferences(0).edit().putBoolean(keys[i],checked).apply();updateVisibility();})
       .setPositiveButton("Готово",(d,w)->updateVisibility()).show();
   }
@@ -652,7 +824,7 @@ public class MainActivity extends Activity {
     final int[] values={5,10,15,20,25,30};
     String[] labels=new String[values.length];int selected=3;
     for(int i=0;i<values.length;i++){labels[i]=values[i]+" секунд";if(values[i]==topIntervalSeconds())selected=i;}
-    new AlertDialog.Builder(this).setTitle("Час зміни верхньої панелі")
+    new GlassBuilder().setTitle("Час зміни верхньої панелі")
       .setSingleChoiceItems(labels,selected,(dialog,which)->{
         getPreferences(0).edit().putInt("top_interval_seconds",values[which]).apply();
         handler.removeCallbacks(rotateHoliday);
@@ -668,7 +840,7 @@ public class MainActivity extends Activity {
     final int[] values={60000,120000,300000};
     String[] labels={"1 хвилина","2 хвилини","5 хвилин"};
     int selected=0;for(int i=0;i<values.length;i++)if(values[i]==gameTimeoutMs())selected=i;
-    new AlertDialog.Builder(this).setTitle("Таймер бездіяльності у грі")
+    new GlassBuilder().setTitle("Таймер бездіяльності у грі")
       .setSingleChoiceItems(labels,selected,(d,w)->{getPreferences(0).edit().putInt("game_timeout",values[w]).apply();d.dismiss();})
       .setNegativeButton("Скасувати",null).show();
   }
@@ -676,25 +848,25 @@ public class MainActivity extends Activity {
     String[] labels={"30 секунд","1 хвилина","2 хвилини","5 хвилин"};
     int[] values={30000,60000,120000,300000};int selected=0;
     for(int i=0;i<values.length;i++)if(values[i]==timeout)selected=i;
-    new AlertDialog.Builder(this).setTitle("Час бездіяльності")
+    new GlassBuilder().setTitle("Час бездіяльності")
       .setSingleChoiceItems(labels,selected,(d,w)->{timeout=values[w];getPreferences(0).edit().putInt("timeout",timeout).apply();d.dismiss();})
       .setNegativeButton("Скасувати",null).show();
   }
   private void silenceSettings(){
     LinearLayout layout=new LinearLayout(this);layout.setOrientation(LinearLayout.VERTICAL);
     layout.setPadding(dp(22),dp(12),dp(22),dp(10));
-    CheckBox enabledBox=new CheckBox(this);enabledBox.setText("Увімкнути хвилину мовчання");
+    Switch enabledBox=new Switch(glassContext());enabledBox.setText("Увімкнути хвилину мовчання");
     enabledBox.setChecked(getPreferences(0).getBoolean("silence_enabled",true));layout.addView(enabledBox);
     TextView time=new TextView(this);time.setTextColor(Color.DKGRAY);time.setTextSize(21);
     String saved=getPreferences(0).getString("silence_time","09:00");time.setText("Час початку: "+saved);
     time.setPadding(0,dp(18),0,dp(18));layout.addView(time);
     final String[] chosen={saved};
     time.setOnClickListener(v->{String[] parts=chosen[0].split(":");
-      new TimePickerDialog(this,(picker,h,m)->{chosen[0]=String.format(Locale.US,"%02d:%02d",h,m);time.setText("Час початку: "+chosen[0]);},
-        Integer.parseInt(parts[0]),Integer.parseInt(parts[1]),true).show();});
+      showGlassPicker(new TimePickerDialog(glassContext(),(picker,h,m)->{chosen[0]=String.format(Locale.US,"%02d:%02d",h,m);time.setText("Час початку: "+chosen[0]);},
+        Integer.parseInt(parts[0]),Integer.parseInt(parts[1]),true));});
     TextView info=new TextView(this);info.setText("Тривалість: 60 секунд\nНа весь екран з’являється пам’ятне зображення, лунає цокання. Інші звуки MalinForest призупиняються.");
     info.setTextColor(Color.DKGRAY);layout.addView(info);
-    new AlertDialog.Builder(this).setTitle("Хвилина мовчання").setView(layout)
+    new GlassBuilder().setTitle("Хвилина мовчання").setView(layout)
       .setNegativeButton("Скасувати",null).setPositiveButton("Зберегти",(d,w)->{
         getPreferences(0).edit().putBoolean("silence_enabled",enabledBox.isChecked()).putString("silence_time",chosen[0]).apply();
         checkSilence();
@@ -706,12 +878,21 @@ public class MainActivity extends Activity {
     int start=Integer.parseInt(parts[0])*60+Integer.parseInt(parts[1]);
     int current=now.get(Calendar.HOUR_OF_DAY)*60+now.get(Calendar.MINUTE);
     boolean within=getPreferences(0).getBoolean("silence_enabled",true)&&current==start;
+    // An actual scheduled minute always preempts a manual preview, including manual silence.
+    if(inManual()){
+      if(within&&!today.equals(lastSilenceDay)){
+        finishManual(false);restoreAfterScheduledSilence=true;startSilence(today);
+      }
+      return;
+    }
     if(silenceActive){if(!within||!today.equals(lastSilenceDay))endSilence();return;}
     if(within&&!today.equals(lastSilenceDay))startSilence(today);
   }
   private void startSilence(String today){
     if(root==null)return;
-    lastSilenceDay=today;silenceActive=true;syncYoutubePlayback();
+    if(manualDialog!=null){manualDialog.dismiss();manualDialog=null;}
+    if(manualMode!=MANUAL_SILENCE)lastSilenceDay=today;
+    silenceActive=true;syncYoutubePlayback();
     if(screenNewsShowing)finishScreenNews();
     updateSeasonVisibility();
     applyAlertAppearance();
@@ -721,13 +902,16 @@ public class MainActivity extends Activity {
     if(gameSound!=null)try{gameSound.pause();}catch(Exception ignored){}
     if(web!=null)web.onPause();
     silenceOverlay=new FrameLayout(this);silenceOverlay.setBackgroundColor(Color.BLACK);
+    if(inManual())silenceOverlay.setClickable(true);
     ImageView image=new ImageView(this);
     Uri customImage=gameFile("silence.png");
     if(customImage!=null)try{image.setImageURI(customImage);}catch(Exception ignored){image.setImageResource(R.drawable.silence_memorial);}
     else image.setImageResource(R.drawable.silence_memorial);
     image.setScaleType(ImageView.ScaleType.FIT_CENTER);
     silenceOverlay.addView(image,new FrameLayout.LayoutParams(-1,-1));
-    root.addView(silenceOverlay,new FrameLayout.LayoutParams(-1,-1));
+    FrameLayout.LayoutParams silenceParams=new FrameLayout.LayoutParams(-1,-1);
+    if(manualMode==MANUAL_SILENCE)silenceParams.bottomMargin=dp(64);
+    root.addView(silenceOverlay,silenceParams);
     if(topPanel!=null){topPanel.setVisibility(View.VISIBLE);topPanel.bringToFront();}
     try{
       Uri customSound=gameFile("silence.mp3");
@@ -747,11 +931,12 @@ public class MainActivity extends Activity {
     if(silenceOverlay!=null){root.removeView(silenceOverlay);silenceOverlay=null;}
     applyAlertAppearance();
     if(web!=null)web.onResume();
+    if(restoreAfterScheduledSilence){restoreAfterScheduledSilence=false;updateVisibility();}
     if(silencePausedBirthday&&birthdayMusic!=null)try{birthdayMusic.start();}catch(Exception ignored){}
     silencePausedBirthday=false;
     if(gameSound!=null)try{gameSound.start();}catch(Exception ignored){}
     resumeYoutubeIfHome();
-    if(!youtubeReplacesBackground()&&!siteOpen&&!birthdayShowing&&video!=null&&!playlist.isEmpty())try{video.start();}catch(Exception ignored){}
+    if(!inManual()&&!youtubeReplacesBackground()&&!siteOpen&&!birthdayShowing&&video!=null&&!playlist.isEmpty())try{video.start();}catch(Exception ignored){}
   }
   private void volumeSettings(){
     LinearLayout layout=new LinearLayout(this);layout.setOrientation(LinearLayout.VERTICAL);
@@ -765,14 +950,14 @@ public class MainActivity extends Activity {
       TextView label=new TextView(this);label.setTextColor(Color.DKGRAY);
       int value=getPreferences(0).getInt(keys[i],defaults[i]);
       label.setText(names[i]+" — "+value+"%");layout.addView(label);
-      SeekBar bar=new SeekBar(this);bar.setMax(100);bar.setProgress(value);bars[i]=bar;layout.addView(bar);
+      SeekBar bar=new SeekBar(glassContext());bar.setMax(100);bar.setProgress(value);bars[i]=bar;layout.addView(bar);
       bar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener(){
         public void onProgressChanged(SeekBar b,int progress,boolean user){label.setText(names[slot]+" — "+progress+"%");}
         public void onStartTrackingTouch(SeekBar b){}
         public void onStopTrackingTouch(SeekBar b){}
       });
     }
-    new AlertDialog.Builder(this).setTitle("Регулювання звуку").setView(layout)
+    new GlassBuilder().setTitle("Регулювання звуку").setView(layout)
       .setNegativeButton("Скасувати",null).setPositiveButton("Зберегти",(d,w)->{
         android.content.SharedPreferences.Editor edit=getPreferences(0).edit();
         for(int i=0;i<keys.length;i++)edit.putInt(keys[i],bars[i].getProgress());edit.apply();
@@ -1100,7 +1285,7 @@ public class MainActivity extends Activity {
   private void applyAlertAppearance(){
     if(alertTile==null)return;
     boolean show=getPreferences(0).getBoolean("alert_visible",true) && (!screenNewsShowing||getPreferences(0).getBoolean("alert_in_news",true));
-    alertTile.setVisibility(show&&!silenceActive&&!siteOpen&&!birthdayShowing&&gameOverlay==null?View.VISIBLE:View.GONE);
+    alertTile.setVisibility(show&&!inManual()&&!silenceActive&&!siteOpen&&!birthdayShowing&&gameOverlay==null?View.VISIBLE:View.GONE);
     String style=getPreferences(0).getString("alert_style","tile");
     int opacity=getPreferences(0).getInt("alert_opacity",50);
     if(style.equals("none")){alertTile.setBackgroundColor(Color.TRANSPARENT);alertTile.setElevation(0);}
@@ -1113,15 +1298,15 @@ public class MainActivity extends Activity {
   private void alertSettings(){
     android.content.SharedPreferences prefs=getPreferences(0);
     LinearLayout box=new LinearLayout(this);box.setOrientation(LinearLayout.VERTICAL);box.setPadding(dp(22),dp(12),dp(22),dp(12));
-    CheckBox visible=new CheckBox(this);visible.setText("Показувати карту");visible.setChecked(prefs.getBoolean("alert_visible",true));box.addView(visible);
-    CheckBox inNews=new CheckBox(this);inNews.setText("Відображати у новині");inNews.setChecked(prefs.getBoolean("alert_in_news",true));box.addView(inNews);
+    Switch visible=new Switch(glassContext());visible.setText("Показувати карту");visible.setChecked(prefs.getBoolean("alert_visible",true));box.addView(visible);
+    Switch inNews=new Switch(glassContext());inNews.setText("Відображати у новині");inNews.setChecked(prefs.getBoolean("alert_in_news",true));box.addView(inNews);
     TextView sourceTitle=new TextView(this);sourceTitle.setText("Джерело карти");sourceTitle.setTextSize(16);
     sourceTitle.setPadding(0,dp(14),0,0);box.addView(sourceTitle);
     final int[] sourceSelection={alertSource()};
-    RadioGroup sources=new RadioGroup(this);sources.setOrientation(RadioGroup.VERTICAL);
+    RadioGroup sources=new RadioGroup(glassContext());sources.setOrientation(RadioGroup.VERTICAL);
     final int[] sourceIds=new int[ALERT_SOURCE_NAMES.length];
     for(int i=0;i<ALERT_SOURCE_NAMES.length;i++){
-      RadioButton choice=new RadioButton(this);sourceIds[i]=View.generateViewId();choice.setId(sourceIds[i]);
+      RadioButton choice=new RadioButton(glassContext());sourceIds[i]=View.generateViewId();choice.setId(sourceIds[i]);
       choice.setText(ALERT_SOURCE_NAMES[i]);sources.addView(choice);
     }
     sources.check(sourceIds[sourceSelection[0]]);box.addView(sources);
@@ -1130,11 +1315,11 @@ public class MainActivity extends Activity {
     LinearLayout zoomBox=new LinearLayout(this);zoomBox.setOrientation(LinearLayout.VERTICAL);zoomBox.setPadding(0,dp(10),0,dp(8));
     TextView zoomTitle=new TextView(this);zoomTitle.setText("Початковий масштаб карти DIMAP");zoomTitle.setTextSize(16);zoomBox.addView(zoomTitle);
     final int[] zoomSelection={dimapZoom()};
-    RadioGroup zooms=new RadioGroup(this);zooms.setOrientation(RadioGroup.VERTICAL);
+    RadioGroup zooms=new RadioGroup(glassContext());zooms.setOrientation(RadioGroup.VERTICAL);
     String[] zoomNames={"Уся Україна","Житомирська область","Малин та околиці"};
     final int[] zoomIds=new int[zoomNames.length];
     for(int i=0;i<zoomNames.length;i++){
-      RadioButton choice=new RadioButton(this);zoomIds[i]=View.generateViewId();choice.setId(zoomIds[i]);
+      RadioButton choice=new RadioButton(glassContext());zoomIds[i]=View.generateViewId();choice.setId(zoomIds[i]);
       choice.setText(zoomNames[i]);zooms.addView(choice);
     }
     zooms.check(zoomIds[zoomSelection[0]]);zoomBox.addView(zooms);
@@ -1156,21 +1341,21 @@ public class MainActivity extends Activity {
       Toast.makeText(this,"Оновлення мапи…",Toast.LENGTH_SHORT).show();
     });
     TextView refreshTitle=new TextView(this);refreshTitle.setText("Примусове перезавантаження карти");refreshTitle.setTextSize(16);box.addView(refreshTitle);
-    Spinner intervals=new Spinner(this);String[] choices={"Без примусового перезавантаження","10 секунд","15 секунд","30 секунд","1 хвилина","2 хвилини","5 хвилин"};int[] values={0,10,15,30,60,120,300};
-    intervals.setAdapter(new ArrayAdapter<String>(this,android.R.layout.simple_spinner_dropdown_item,choices));
+    Spinner intervals=new Spinner(glassContext());String[] choices={"Без примусового перезавантаження","10 секунд","15 секунд","30 секунд","1 хвилина","2 хвилини","5 хвилин"};int[] values={0,10,15,30,60,120,300};
+    intervals.setAdapter(new ArrayAdapter<String>(glassContext(),android.R.layout.simple_spinner_dropdown_item,choices));
     for(int i=0;i<values.length;i++)if(values[i]==alertInterval())intervals.setSelection(i);box.addView(intervals);
     TextView intervalHint=label("Без перезавантаження карта оновлює дані власними засобами. Перевіряйте стан з’єднання; за потреби натисніть «Оновити мапу».",12,false);
     intervalHint.setTextColor(Color.DKGRAY);box.addView(intervalHint);
     TextView appearance=new TextView(this);appearance.setText("Оформлення карти");appearance.setTextSize(16);appearance.setPadding(0,dp(12),0,0);box.addView(appearance);
-    Spinner styles=new Spinner(this);String[] st={"Без рамки та фону","Напівпрозора плитка","Тонка рамка"};String[] keys={"none","tile","border"};
-    styles.setAdapter(new ArrayAdapter<String>(this,android.R.layout.simple_spinner_dropdown_item,st));
+    Spinner styles=new Spinner(glassContext());String[] st={"Без рамки та фону","Напівпрозора плитка","Тонка рамка"};String[] keys={"none","tile","border"};
+    styles.setAdapter(new ArrayAdapter<String>(glassContext(),android.R.layout.simple_spinner_dropdown_item,st));
     String selected=prefs.getString("alert_style","tile");for(int i=0;i<keys.length;i++)if(keys[i].equals(selected))styles.setSelection(i);box.addView(styles);
     TextView opLabel=new TextView(this);opLabel.setText("Непрозорість плитки: "+prefs.getInt("alert_opacity",50)+"%");box.addView(opLabel);
-    SeekBar op=new SeekBar(this);op.setMax(80);op.setProgress(prefs.getInt("alert_opacity",50)-10);box.addView(op);
+    SeekBar op=new SeekBar(glassContext());op.setMax(80);op.setProgress(prefs.getInt("alert_opacity",50)-10);box.addView(op);
     op.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener(){public void onProgressChanged(SeekBar b,int v,boolean user){opLabel.setText("Непрозорість плитки: "+(v+10)+"%");}public void onStartTrackingTouch(SeekBar b){}public void onStopTrackingTouch(SeekBar b){}});
     TextView hint=new TextView(this);hint.setText("Утримуйте карту 2 секунди для переміщення та зміни розміру. Сайт може не підтримувати вбудовування в WebView.");box.addView(hint);
     ScrollView scroll=new ScrollView(this);scroll.addView(box);
-    new AlertDialog.Builder(this).setTitle("Налаштування карти").setView(scroll)
+    new GlassBuilder().setTitle("Налаштування карти").setView(scroll)
       .setPositiveButton("Зберегти",(d,w)->{prefs.edit().putBoolean("alert_visible",visible.isChecked()).putBoolean("alert_in_news",inNews.isChecked())
         .putInt("alert_source",sourceSelection[0]).putInt("dimap_zoom",zoomSelection[0]).putInt("alert_interval",values[intervals.getSelectedItemPosition()])
         .putString("alert_style",keys[styles.getSelectedItemPosition()]).putInt("alert_opacity",op.getProgress()+10).apply();loadAlertSource();applyAlertAppearance();})
@@ -1193,13 +1378,15 @@ public class MainActivity extends Activity {
     return 0;
   }
   private void updateSettings(){
-    new AlertDialog.Builder(this).setTitle("Оновлення MalinForest")
+    new GlassBuilder().setTitle("Оновлення MalinForest")
       .setMessage("Встановлена версія: "+appVersion()+"\n\nОновлення перевіряються у GitHub Releases. Потрібен інтернет.")
       .setPositiveButton("Перевірити оновлення",(d,w)->checkForUpdate())
       .setNegativeButton("Закрити",null).show();
   }
   private void checkForUpdate(){
-    final ProgressDialog progress=ProgressDialog.show(this,"Оновлення MalinForest","Перевіряємо наявність нової версії…",true,false);
+    final ProgressDialog progress=new ProgressDialog(glassContext());
+    progress.setTitle("Оновлення MalinForest");progress.setMessage("Перевіряємо наявність нової версії…");
+    progress.setIndeterminate(true);progress.setCancelable(false);showGlass(progress,false);
     new Thread(()->{
       String version=null,url=null,error=null;
       try{
@@ -1232,15 +1419,15 @@ public class MainActivity extends Activity {
       runOnUiThread(()->{
         if(isFinishing())return;
         progress.dismiss();
-        if(problem!=null){new AlertDialog.Builder(this).setTitle("Помилка перевірки")
+        if(problem!=null){new GlassBuilder().setTitle("Помилка перевірки")
           .setMessage("Не вдалося перевірити оновлення.\n"+problem).setPositiveButton("OK",null).show();return;}
-        if(compareVersions(latest,appVersion())<=0){new AlertDialog.Builder(this)
+        if(compareVersions(latest,appVersion())<=0){new GlassBuilder()
           .setTitle("Оновлень немає").setMessage("Встановлено останню версію: "+appVersion())
           .setPositiveButton("OK",null).show();return;}
-        if(apkUrl==null){new AlertDialog.Builder(this).setTitle("Доступна версія "+latest)
+        if(apkUrl==null){new GlassBuilder().setTitle("Доступна версія "+latest)
           .setMessage("У GitHub Releases поки немає APK для цієї версії.")
           .setPositiveButton("OK",null).show();return;}
-        new AlertDialog.Builder(this).setTitle("Доступна нова версія "+latest)
+        new GlassBuilder().setTitle("Доступна нова версія "+latest)
           .setMessage("Встановлена: "+appVersion()+"\nНова: "+latest+"\n\nЗавантажити APK та запустити встановлення?")
           .setPositiveButton("Завантажити та встановити",(d,w)->downloadUpdate(apkUrl,latest))
           .setNegativeButton("Пізніше",null).show();
@@ -1301,7 +1488,7 @@ public class MainActivity extends Activity {
     if(updateProgressDialog==null)return;
     if(!success||apk==null){
       dismissUpdateProgress();
-      if(!isFinishing())new AlertDialog.Builder(this).setTitle("Помилка завантаження")
+      if(!isFinishing())new GlassBuilder().setTitle("Помилка завантаження")
         .setMessage("Не вдалося завантажити APK. Перевірте інтернет і повторіть спробу.")
         .setPositiveButton("OK",null).show();
       return;
@@ -1342,7 +1529,7 @@ public class MainActivity extends Activity {
       layout.addView(updateProgressBar,barParams);
       updateProgressStatus=new TextView(this);updateProgressStatus.setText("Завантаження файлу APK…");
       layout.addView(updateProgressStatus);
-      updateProgressDialog=new AlertDialog.Builder(this).setTitle("Оновлення MalinForest v"+version)
+      updateProgressDialog=new GlassBuilder().setTitle("Оновлення MalinForest v"+version)
         .setView(layout).setNegativeButton("Скасувати",null)
         .setPositiveButton("Встановити",(d,w)->{Uri apk=downloadedUpdateUri;dismissUpdateProgress();if(apk!=null)installUpdate(apk);})
         .setCancelable(false).create();
@@ -1352,7 +1539,7 @@ public class MainActivity extends Activity {
           if(updateDownloadId!=-1)cancelUpdateDownload();else dismissUpdateProgress();
         });
       });
-      updateProgressDialog.show();
+      showGlass(updateProgressDialog,false);
       updateReceiver=new BroadcastReceiver(){@Override public void onReceive(Context context,Intent intent){
         if(intent.getLongExtra(android.app.DownloadManager.EXTRA_DOWNLOAD_ID,-1)==updateDownloadId)
           handler.post(updateProgressPoll);
@@ -1361,7 +1548,7 @@ public class MainActivity extends Activity {
       handler.post(updateProgressPoll);
     }catch(Exception e){
       cancelUpdateDownload();
-      new AlertDialog.Builder(this).setTitle("Помилка завантаження")
+      new GlassBuilder().setTitle("Помилка завантаження")
         .setMessage(e.getMessage()).setPositiveButton("OK",null).show();
     }
   }
@@ -1371,27 +1558,155 @@ public class MainActivity extends Activity {
       install.setDataAndType(apk,"application/vnd.android.package-archive");
       install.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION|Intent.FLAG_ACTIVITY_NEW_TASK);
       startActivity(install);
-    }catch(Exception e){new AlertDialog.Builder(this).setTitle("Встановлення оновлення")
+    }catch(Exception e){new GlassBuilder().setTitle("Встановлення оновлення")
       .setMessage("Не вдалося відкрити встановлення APK. Перевірте дозвіл на встановлення з цього джерела.\n"+e.getMessage())
       .setPositiveButton("OK",null).show();}
   }
 
   private void settings(){
-    String[] sections={"Файли","Відображення елементів","Розклад та час",
-      "Звуки та відео","Оновлення додатка"};
-    new AlertDialog.Builder(this).setTitle("Налаштування MalinForest")
-      .setItems(sections,(d,w)->{
-        if(w==0)filesSettings();
-        if(w==1)elementsSettings();
-        if(w==2)scheduleSettings();
-        if(w==3)mediaSettings();
-        if(w==4)updateSettings();
-      }).show();
+    if(inManual()||silenceActive)return;
+    String[] names={"Файли","Відображення елементів","Розклад та час","Звуки та відео","Ручний запуск","Оновлення додатка"};
+    String[] details={"Папки, Excel та джерела даних","Елементи головного екрана","Привітання, таймери та події","Гучність і відтворення","Привітання та новини","Версія "+appVersion()};
+    int[] icons={0,1,2,3,4,5};
+    final AlertDialog[] holder=new AlertDialog[1];
+    Runnable[] actions={this::filesSettings,this::elementsSettings,this::scheduleSettings,this::mediaSettings,this::manualSettings,this::updateSettings};
+    View menu=glassGrid(names,details,icons,false,index->{holder[0].dismiss();if(!inManual()&&!silenceActive)actions[index].run();});
+    holder[0]=new GlassBuilder().setTitle("Налаштування MalinForest").setView(menu).setNegativeButton("Закрити",null).create();
+    showGlass(holder[0],true);
+  }
+  private void manualSettings(){
+    if(silenceActive||inManual())return;
+    String[] names={"Привітання іменинників","Привітання ювілярів","Хвилина мовчання","Показ новин"};
+    String[] details={"Запустити показ","Запустити показ","Запустити показ","Запустити показ"};
+    int[] icons={6,7,8,9};
+    View menu=glassGrid(names,details,icons,true,index->{
+      if(manualDialog!=null){manualDialog.dismiss();manualDialog=null;}
+      startManual(index+1);
+    });
+    manualDialog=new GlassBuilder().setTitle("Ручний запуск").setView(menu)
+      .setNegativeButton("Назад",(d,w)->settings()).create();
+    final AlertDialog dialog=manualDialog;
+    dialog.setOnDismissListener(d->{if(manualDialog==dialog)manualDialog=null;});
+    showGlass(dialog,true);
+  }
+  private Calendar nextBirthdayDate(Person person){
+    Calendar today=Calendar.getInstance();
+    today.set(Calendar.HOUR_OF_DAY,0);today.set(Calendar.MINUTE,0);today.set(Calendar.SECOND,0);today.set(Calendar.MILLISECOND,0);
+    Calendar date=(Calendar)today.clone();
+    // Feb 29 is observed only in a leap year, matching the existing automatic date rule.
+    for(int year=today.get(Calendar.YEAR);year<=today.get(Calendar.YEAR)+8;year++){
+      date.clear();date.setLenient(false);date.set(year,person.month-1,person.day,0,0,0);
+      try{if(date.getTimeInMillis()>=today.getTimeInMillis())return date;}catch(IllegalArgumentException ignored){}
+    }
+    return null;
+  }
+  private void startManual(int mode){
+    checkSilence();
+    if(silenceActive||inManual())return;
+    if(birthdayShowing||gameOverlay!=null){Toast.makeText(this,"Спочатку завершіть поточний показ",Toast.LENGTH_SHORT).show();return;}
+    // Snapshot the available records; manual navigation never advances the automatic queues.
+    if(mode==MANUAL_BIRTHDAY||mode==MANUAL_JUBILEE){
+      birthdayQueue.clear();birthdayDeferred.clear();
+      long closest=Long.MAX_VALUE;
+      for(Person person:people){
+        Calendar date=nextBirthdayDate(person);if(date==null)continue;
+        int age=date.get(Calendar.YEAR)-person.year;
+        if(mode==MANUAL_JUBILEE&&(age<25||age%5!=0))continue;
+        long when=date.getTimeInMillis();
+        if(when<closest){closest=when;birthdayQueue.clear();}
+        if(when==closest)birthdayQueue.add(person);
+      }
+      if(birthdayQueue.isEmpty()){Toast.makeText(this,"Немає відповідних іменинників у файлі Excel",Toast.LENGTH_LONG).show();return;}
+      Collections.sort(birthdayQueue,(a,b)->a.name.compareToIgnoreCase(b.name));
+      for(Person person:birthdayQueue)birthdayDeferred.add(!todayKey().equals(new SimpleDateFormat("yyyy-MM-dd",Locale.US).format(nextBirthdayDate(person).getTime())));
+    }
+    manualMode=mode;manualIndex=0;
+    if(siteOpen)showVideo();
+    if(screenNewsShowing)finishScreenNews();
+    if(video!=null&&video.isPlaying())video.pause();
+    syncYoutubePlayback();applyAlertAppearance();updateVisibility();
+    setTouchPromptVisible(false);
+    if(mode==MANUAL_NEWS){manualNews.clear();manualNews.addAll(eligibleScreenNews());if(manualNews.isEmpty())refreshScreenNews();}
+    renderManual();resetManualIdle();
+  }
+  private void resetManualIdle(){handler.removeCallbacks(manualIdle);if(inManual())handler.postDelayed(manualIdle,60000L);}
+  private int manualCount(){
+    if(manualMode==MANUAL_BIRTHDAY||manualMode==MANUAL_JUBILEE)return birthdayQueue.size();
+    if(manualMode==MANUAL_NEWS)return manualNews.size();
+    return 0;
+  }
+  private TextView manualButton(String text,int color){
+    TextView b=label(text,16,true);b.setGravity(Gravity.CENTER);b.setMaxLines(2);b.setPadding(dp(5),dp(2),dp(5),dp(2));
+    if(Build.VERSION.SDK_INT>=26)b.setAutoSizeTextTypeUniformWithConfiguration(10,16,1,android.util.TypedValue.COMPLEX_UNIT_SP);b.setBackground(bg(color,9));return b;
+  }
+  private void showManualBar(){
+    if(manualBar!=null)root.removeView(manualBar);
+    manualBar=new FrameLayout(this);manualBar.setBackgroundColor(0xE610261B);
+    FrameLayout.LayoutParams bar=new FrameLayout.LayoutParams(-1,dp(64),Gravity.BOTTOM);
+    root.addView(manualBar,bar);
+    LinearLayout navigation=new LinearLayout(this);navigation.setGravity(Gravity.CENTER_VERTICAL);navigation.setPadding(dp(10),0,0,0);
+    LinearLayout barRow=new LinearLayout(this);barRow.setGravity(Gravity.CENTER_VERTICAL);barRow.setPadding(0,0,dp(10),0);
+    manualBar.addView(barRow,new FrameLayout.LayoutParams(-1,-1));
+    barRow.addView(navigation,new LinearLayout.LayoutParams(0,-1,2));
+    if(manualMode==MANUAL_NEWS||manualCount()>1){
+      String previous=manualMode==MANUAL_NEWS?"‹ Попередня новина":"‹ Попередній";
+      String next=manualMode==MANUAL_NEWS?"Наступна новина ›":"Наступний ›";
+      TextView manualPrevious=manualButton(previous,0xFF32654A),manualNext=manualButton(next,0xFF32654A);
+      boolean canNavigate=manualCount()>1;
+      manualPrevious.setEnabled(canNavigate);manualNext.setEnabled(canNavigate);
+      manualPrevious.setAlpha(canNavigate?1f:0.45f);manualNext.setAlpha(canNavigate?1f:0.45f);
+      navigation.addView(manualPrevious,new LinearLayout.LayoutParams(0,dp(48),1));
+      LinearLayout.LayoutParams np=new LinearLayout.LayoutParams(0,dp(48),1);np.leftMargin=dp(8);navigation.addView(manualNext,np);
+      manualPrevious.setOnClickListener(v->moveManual(-1));manualNext.setOnClickListener(v->moveManual(1));
+    }
+    TextView finish=manualButton("Завершити ручний режим",0xFF963D37);
+    LinearLayout.LayoutParams ep=new LinearLayout.LayoutParams(0,dp(48),1);ep.leftMargin=dp(10);barRow.addView(finish,ep);
+    finish.setOnClickListener(v->finishManual(true));manualBar.bringToFront();
+  }
+  private void moveManual(int delta){
+    int count=manualCount();if(!inManual()||count<2)return;
+    manualIndex=(manualIndex+delta+count)%count;renderManual();resetManualIdle();
+  }
+  private void clearManualMessage(){if(manualMessage!=null){root.removeView(manualMessage);manualMessage=null;}}
+  private void showManualMessage(String title,String body){
+    clearManualMessage();manualMessage=new FrameLayout(this);manualMessage.setBackground(bg(0xFF173E2B,0));manualMessage.setClickable(true);
+    FrameLayout.LayoutParams mp=new FrameLayout.LayoutParams(-1,-1);mp.bottomMargin=dp(64);root.addView(manualMessage,mp);
+    LinearLayout column=new LinearLayout(this);column.setOrientation(LinearLayout.VERTICAL);column.setGravity(Gravity.CENTER);column.setPadding(dp(40),dp(90),dp(40),dp(20));
+    manualMessage.addView(column,new FrameLayout.LayoutParams(-1,-1));
+    TextView heading=label(title,24,true);heading.setTextColor(0xFFFFD992);heading.setGravity(Gravity.CENTER);column.addView(heading);
+    TextView message=label(body,40,true);message.setGravity(Gravity.CENTER);message.setPadding(0,dp(22),0,0);column.addView(message);
+    if(topPanel!=null)topPanel.bringToFront();
+  }
+  private void renderManual(){
+    if(!inManual())return;
+    clearManualMessage();
+    if(manualMode==MANUAL_BIRTHDAY||manualMode==MANUAL_JUBILEE){
+      handler.removeCallbacks(nextBirthdayCard);birthdayQueueIndex=manualIndex;showNextBirthday();
+    }else if(manualMode==MANUAL_NEWS){
+      if(screenNewsShowing)finishScreenNews();
+      if(manualNews.isEmpty())showManualMessage("ЛІСОВІ НОВИНИ","Очікуємо завантаження новин…");
+      else renderScreenNews(manualNews.get(manualIndex));
+    }else if(manualMode==MANUAL_SILENCE&&!silenceActive)startSilence(todayKey());
+    applyAlertAppearance();if(gamesButton!=null)gamesButton.setVisibility(View.GONE);if(bottomPanel!=null)bottomPanel.setVisibility(View.GONE);
+    showManualBar();
+  }
+  private void finishManual(boolean resume){
+    if(!inManual())return;
+    handler.removeCallbacks(manualIdle);handler.removeCallbacks(nextBirthdayCard);
+    if(manualBar!=null){root.removeView(manualBar);manualBar=null;}
+    clearManualMessage();
+    if(manualMode==MANUAL_SILENCE&&silenceActive)endSilence();
+    if(screenNewsShowing)finishScreenNews();
+    if(birthdayShowing){if(birthdayOverlay!=null){root.removeView(birthdayOverlay);birthdayOverlay=null;}stopBirthdayMusic();birthdayShowing=false;}
+    manualNews.clear();manualMode=MANUAL_NONE;
+    setTouchPromptVisible(true);
+    if(resume){updateVisibility();applyAlertAppearance();updateSeasonVisibility();if(activityResumed)playCurrent();}
+    else{if(video!=null&&video.isPlaying())video.pause();}
   }
   private void filesSettings(){
     String[] opts={"Вибрати папку з відео","Вибрати папку з файлами (MalinForest)",
       "Оновити список відео","Оновити свята та новини","Перечитати Excel"};
-    new AlertDialog.Builder(this).setTitle("Файли").setItems(opts,(d,w)->{
+    new GlassBuilder().setTitle("Файли").setItems(opts,(d,w)->{
       if(w==0)chooseFolder();
       if(w==1)chooseDataFolder();
       if(w==2&&folder!=null)loadFolder(folder,true);
@@ -1409,7 +1724,7 @@ public class MainActivity extends Activity {
       if(keys[i]==null){opts[i]=names[i]+"  ›";continue;}
       opts[i]=(enabled(keys[i])?"☑  ":"☐  ")+names[i];
     }
-    new AlertDialog.Builder(this).setTitle("Відображення елементів")
+    new GlassBuilder().setTitle("Відображення елементів")
       .setItems(opts,(d,w)->{
         if(w==1){alertSettings();return;}
         if(w==8){seasonSettings();return;}
@@ -1468,8 +1783,8 @@ public class MainActivity extends Activity {
     if(value.matches("[0-9]{4}-[0-9]{2}-[0-9]{2}")){
       c.set(Integer.parseInt(value.substring(0,4)),Integer.parseInt(value.substring(5,7))-1,Integer.parseInt(value.substring(8,10)));
     }
-    DatePickerDialog picker=new DatePickerDialog(this,(view,y,m,d)->onSelected.accept(String.format(Locale.US,"%04d-%02d-%02d",y,m+1,d)),c.get(Calendar.YEAR),c.get(Calendar.MONTH),c.get(Calendar.DAY_OF_MONTH));
-    picker.setTitle(title);picker.show();
+    DatePickerDialog picker=new DatePickerDialog(glassContext(),(view,y,m,d)->onSelected.accept(String.format(Locale.US,"%04d-%02d-%02d",y,m+1,d)),c.get(Calendar.YEAR),c.get(Calendar.MONTH),c.get(Calendar.DAY_OF_MONTH));
+    picker.setTitle(title);showGlassPicker(picker);
   }
   private void youtubeDateSettings(boolean enableOnSave){
     String start=youtubeStartDate(),end=youtubeEndDate();
@@ -1478,19 +1793,19 @@ public class MainActivity extends Activity {
     LinearLayout box=new LinearLayout(this);box.setOrientation(LinearLayout.VERTICAL);box.setPadding(dp(20),dp(8),dp(20),dp(8));
     TextView hint=label("Показ з 00:00 першого дня до кінця останнього дня включно.",14,false);
     box.addView(hint,new LinearLayout.LayoutParams(-1,-2));
-    Button from=new Button(this),to=new Button(this);
+    Button from=new Button(glassContext()),to=new Button(glassContext());
     from.setText("З: "+displayYoutubeDate(dates[0]));to.setText("По: "+displayYoutubeDate(dates[1]));
     box.addView(from,new LinearLayout.LayoutParams(-1,-2));box.addView(to,new LinearLayout.LayoutParams(-1,-2));
     from.setOnClickListener(v->chooseYoutubeDate("Початок показу",dates[0],date->{dates[0]=date;from.setText("З: "+displayYoutubeDate(date));}));
     to.setOnClickListener(v->chooseYoutubeDate("Останній день показу",dates[1],date->{dates[1]=date;to.setText("По: "+displayYoutubeDate(date));}));
-    AlertDialog dialog=new AlertDialog.Builder(this).setTitle("Період новорічного показу").setView(box)
+    AlertDialog dialog=new GlassBuilder().setTitle("Період новорічного показу").setView(box)
       .setNegativeButton("Назад",(d,w)->youtubeSettings()).setPositiveButton("Зберегти",null).create();
     dialog.setOnShowListener(d->dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v->{
       if(!validYoutubeRange(dates[0],dates[1])){Toast.makeText(this,"Дата завершення не може бути раніше дати початку",Toast.LENGTH_LONG).show();return;}
       SharedPreferences.Editor editor=getPreferences(0).edit().putString("new_year_youtube_start_date",dates[0]).putString("new_year_youtube_end_date",dates[1]);
       if(enableOnSave)editor.putBoolean("new_year_youtube_date_limited",true);
       editor.apply();refreshYoutubeMode(false);dialog.dismiss();youtubeSettings();
-    }));dialog.show();
+    }));showGlass(dialog,false);
   }
   private static final String YOUTUBE_EXCEL="Новорічні відео.xlsx";
   private ArrayList<String> excelYoutubeIds=new ArrayList<>();
@@ -1552,7 +1867,7 @@ public class MainActivity extends Activity {
     items.add("Перечитати Excel — "+youtubeExcelStatus);
     items.add((youtubeAudioOnly()?"☑  ":"☐  ")+"Лише звук (без відео)");
     items.add((youtubeFullscreen()?"☑  ":"☐  ")+"На весь екран"+(youtubeAudioOnly()?" (лише звук має пріоритет)":""));
-    new AlertDialog.Builder(this).setTitle("Новорічні відео з YouTube")
+    new GlassBuilder().setTitle("Новорічні відео з YouTube")
       .setItems(items.toArray(new String[0]),(d,w)->{
         if(w==0){
           getPreferences(0).edit().putBoolean("new_year_youtube_enabled",!youtubeEnabled()).apply();refreshYoutubeMode(false);youtubeSettings();}
@@ -1565,7 +1880,7 @@ public class MainActivity extends Activity {
         else if(w==4){getPreferences(0).edit().putBoolean("new_year_youtube_audio_only",!youtubeAudioOnly()).apply();applyYoutubePresentation();youtubeSettings();}
         else if(w==5){getPreferences(0).edit().putBoolean("new_year_youtube_fullscreen",!youtubeFullscreen()).apply();applyYoutubePresentation();youtubeSettings();}
       }).setNegativeButton("Назад",(d,w)->elementsSettings()).setNeutralButton("Де файл?",(d,w)->{
-        new AlertDialog.Builder(this).setTitle(YOUTUBE_EXCEL).setMessage("Покладіть файл у вибрану папку MalinForest поруч з Іменинники.xlsx. Вставляйте повні посилання на окремі відео у стовпець A першого аркуша, по одному на рядок. Список читається лише під час запуску додатка або після натискання Перечитати Excel у меню.")
+        new GlassBuilder().setTitle(YOUTUBE_EXCEL).setMessage("Покладіть файл у вибрану папку MalinForest поруч з Іменинники.xlsx. Вставляйте повні посилання на окремі відео у стовпець A першого аркуша, по одному на рядок. Список читається лише під час запуску додатка або після натискання Перечитати Excel у меню.")
           .setPositiveButton("Назад",(a,b)->youtubeSettings()).show();
       }).show();
   }
@@ -1574,14 +1889,14 @@ public class MainActivity extends Activity {
   // Only visible full-screen YouTube replaces the standard background/news cycle.
   // Audio-only takes precedence over the saved full-screen checkbox.
   private boolean youtubeReplacesBackground(){return youtubeMode()&&youtubeFullscreen()&&!youtubeAudioOnly();}
-  private boolean youtubeHome(){return activityResumed&&youtubeMode()&&!siteOpen&&!birthdayShowing&&!silenceActive&&gameOverlay==null;}
+  private boolean youtubeHome(){return activityResumed&&!inManual()&&youtubeMode()&&!siteOpen&&!birthdayShowing&&!silenceActive&&gameOverlay==null;}
   private boolean youtubeBackgroundReplaced=false;
   private void applyYoutubePresentation(){
     boolean replace=youtubeReplacesBackground();
     boolean wasReplaced=youtubeBackgroundReplaced;
     youtubeBackgroundReplaced=replace;
     if(replace){
-      if(screenNewsShowing)finishScreenNews();
+      if(screenNewsShowing&&!inManual())finishScreenNews();
       if(video!=null)video.pause();
     }
     layoutYoutube();
@@ -1742,7 +2057,7 @@ public class MainActivity extends Activity {
       "Період відображення: "+NEWS_PERIOD_LABELS[newsPeriodIndex()],
       "Стан: "+p.getString("screen_news_status","Ще не перевірено")
     };
-    new AlertDialog.Builder(this).setTitle("Новини між відео")
+    new GlassBuilder().setTitle("Новини між відео")
       .setItems(options,(dialog,which)->{
         if(which==0){
           boolean enabled=!p.getBoolean("screen_news_enabled",false);
@@ -1753,13 +2068,13 @@ public class MainActivity extends Activity {
         }else if(which==1){
           String[] labels={"1 відео","2 відео","3 відео","5 відео","10 відео"};
           int[] values={1,2,3,5,10};
-          new AlertDialog.Builder(this).setTitle("Показувати новину через")
+          new GlassBuilder().setTitle("Показувати новину через")
             .setItems(labels,(d,i)->{p.edit().putInt("screen_news_interval",values[i]).apply();screenNewsSettings();})
             .setNegativeButton("Назад",(d,i)->screenNewsSettings()).show();
         }else if(which==2){
           String[] labels={"30 секунд","1 хвилина","1 хвилина 30 секунд","2 хвилини","3 хвилини"};
           int[] values={30,60,90,120,180};
-          new AlertDialog.Builder(this).setTitle("Тривалість показу новини")
+          new GlassBuilder().setTitle("Тривалість показу новини")
             .setItems(labels,(d,i)->{p.edit().putInt("screen_news_seconds",values[i]).apply();screenNewsSettings();})
             .setNegativeButton("Назад",(d,i)->screenNewsSettings()).show();
         }else if(which==3){
@@ -1775,7 +2090,7 @@ public class MainActivity extends Activity {
           currentValue.setGravity(Gravity.CENTER);
           currentValue.setText(durations[position]+" секунд");
           layout.addView(currentValue,new LinearLayout.LayoutParams(-1,dp(40)));
-          SeekBar slider=new SeekBar(this);
+          SeekBar slider=new SeekBar(glassContext());
           slider.setMax(3);slider.setProgress(position);
           layout.addView(slider,new LinearLayout.LayoutParams(-1,dp(48)));
           TextView ticks=new TextView(this);
@@ -1787,7 +2102,7 @@ public class MainActivity extends Activity {
             public void onStartTrackingTouch(SeekBar bar){}
             public void onStopTrackingTouch(SeekBar bar){}
           });
-          new AlertDialog.Builder(this).setTitle("Час показу одного фото")
+          new GlassBuilder().setTitle("Час показу одного фото")
             .setView(layout)
             .setPositiveButton("Зберегти",(d,w)->{
               p.edit().putInt("screen_news_photo_seconds",durations[slider.getProgress()]).apply();
@@ -1806,7 +2121,7 @@ public class MainActivity extends Activity {
           refreshScreenNews();loadNews();Toast.makeText(this,"Оновлюємо новини…",Toast.LENGTH_SHORT).show();
           screenNewsSettings();
         }else if(which==6){
-          new AlertDialog.Builder(this).setTitle("Період відображення новин")
+          new GlassBuilder().setTitle("Період відображення новин")
             .setSingleChoiceItems(NEWS_PERIOD_LABELS,newsPeriodIndex(),(d,i)->{
               p.edit().putInt("news_period_months",NEWS_PERIODS[i]).apply();
               d.dismiss();applyNewsPeriod();loadNews();
@@ -1872,7 +2187,7 @@ public class MainActivity extends Activity {
     ArrayList<ScreenNews> eligible=eligibleScreenNews();HashSet<String> ids=new HashSet<>();
     for(ScreenNews item:eligible)ids.add(item.id);
     displayedNewsIds.retainAll(ids);
-    if(screenNewsShowing&&!ids.contains(activeScreenNewsUrl))finishScreenNews();
+    if(screenNewsShowing&&!inManual()&&!ids.contains(activeScreenNewsUrl))finishScreenNews();
     if(changed)updateVisibility();
   }
   private void checkNewsFilterDay(){
@@ -2196,6 +2511,10 @@ public class MainActivity extends Activity {
           for(ScreenNews n:fresh)current.add(n.id);
           displayedNewsIds.retainAll(current);
           applyNewsPeriod();prefetchUpcomingNewsPhotos();
+          if(manualMode==MANUAL_NEWS&&manualNews.isEmpty()){
+            manualNews.addAll(eligibleScreenNews());
+            if(!manualNews.isEmpty()){manualIndex=0;renderManual();}
+          }
         }
         getPreferences(0).edit().putString("screen_news_status",
           fresh.isEmpty()?"Новин не завантажено. "+finalError:"Завантажено новин: "+fresh.size()).apply();
@@ -2243,19 +2562,35 @@ public class MainActivity extends Activity {
     screenNewsText.loadDataWithBaseURL("https://malinapk.net/",html,"text/html","UTF-8",null);
   }
 
+  // Strip the site's trailing publication/age/navigation block, not the article itself.
+  // Shared by the automatic and manual news cards, including the RSS fallback.
+  private static String stripNewsFooter(String content){
+    if(content==null)return "";
+    String text=content.replace('\u00a0',' ').replace('\u202f',' ').trim();
+    String noBackLink=text.replaceFirst("(?iu)\\s*\\[?\\s*(?:[<‹«←]{1,3}\\s*:?\\s*)?повернутися\\s+до\\s+сторінки\\s+[«\"“]?новини[»\"”]?\\s*\\]?(?:\\s*\\(https?://[^)\\r\\n]+\\))?\\s*\\z","").trim();
+    boolean hadBackLink=!noBackLink.equals(text);
+    String publication="\\d{1,2}\\.\\d{1,2}\\.\\d{4}\\s+\\d{1,2}:\\d{2}";
+    String noAge=noBackLink.replaceFirst("(?iu)\\s*(?:"+publication+"\\s*)?давність\\s+новини\\s*:\\s*[^\\r\\n]*\\z","").trim();
+    if(hadBackLink||!noAge.equals(noBackLink)){
+      // Some pages put the timestamp on its own line before the return link.
+      if(noAge.equals(noBackLink))noAge=noAge.replaceFirst("\\s*"+publication+"\\s*\\z","").trim();
+    }
+    return noAge;
+  }
+
   private void loadFullNewsText(ScreenNews item){
     if(item.id==null||!item.id.startsWith("https://malinapk.net/"))return;
     new Thread(()->{
       try{
         String html=fetch(item.id);
         String article=articleContentHtml(html);
-        String content=articleFromStructuredData(html);
-        if(content.length()<160)content=articlePlain(article);
+        String content=stripNewsFooter(articleFromStructuredData(html));
+        if(content.length()<160)content=stripNewsFooter(articlePlain(article));
         // A short RSS teaser must never replace a longer article body.
         if(content.length()<160){
           Matcher main=Pattern.compile("(?is)<main\\b[^>]*>(.*?)</main>").matcher(html);
           if(main.find()){
-            String mainText=articlePlain(main.group(1));
+            String mainText=stripNewsFooter(articlePlain(main.group(1)));
             if(mainText.length()>content.length())content=mainText;
           }
         }
@@ -2274,7 +2609,7 @@ public class MainActivity extends Activity {
         }
         final String full=content.replaceAll("\\n{3,}","\\n\\n").trim();
         runOnUiThread(()->{
-          if(!screenNewsShowing||screenNewsText==null||!item.title.equals(screenNewsTitle))return;
+          if(!screenNewsShowing||screenNewsText==null||!item.id.equals(activeScreenNewsUrl)||!item.title.equals(screenNewsTitle))return;
           if(!full.isEmpty()){
             screenNewsBody=full;
             updateNewsTextFlow();
@@ -2286,7 +2621,7 @@ public class MainActivity extends Activity {
   }
 
   private void showScreenNews(){
-    if(youtubeReplacesBackground()||screenNewsShowing)return;
+    if(inManual()||youtubeReplacesBackground()||screenNewsShowing)return;
     ArrayList<ScreenNews> eligible=eligibleScreenNews();
     if(eligible.isEmpty())return;
     ScreenNews selected=null;
@@ -2295,6 +2630,9 @@ public class MainActivity extends Activity {
     displayedNewsIds.add(selected.id);
     prefetchUpcomingNewsPhotos();
     completedVideosSinceNews=0;
+    renderScreenNews(selected);
+  }
+  private void renderScreenNews(ScreenNews selected){
     screenNewsShowing=true;
     activeScreenNewsUrl=selected.id;
     applyAlertAppearance();
@@ -2303,7 +2641,7 @@ public class MainActivity extends Activity {
     screenNewsPanel.setVisibility(View.VISIBLE);
     screenNewsPanel.bringToFront();
     if(seasonVideoOverlay!=null)seasonVideoOverlay.bringToFront();
-    if(youtubeTile!=null&&youtubeTile.getParent()==root&&!youtubeAudioOnly()){
+    if(!inManual()&&youtubeTile!=null&&youtubeTile.getParent()==root&&!youtubeAudioOnly()){
       youtubeTile.bringToFront();
       if(alertTile!=null)alertTile.bringToFront(); // Preserve the alert map's priority.
     }
@@ -2311,15 +2649,15 @@ public class MainActivity extends Activity {
     screenNewsPanel.setOnClickListener(v->openDisplayedNews());
     updateSeasonVisibility();
     if(gamesButton!=null){
-      gamesButton.setVisibility(enabled("games")&&getPreferences(0).getBoolean("screen_news_games_button",false)?View.VISIBLE:View.GONE);
+      gamesButton.setVisibility(!inManual()&&enabled("games")&&getPreferences(0).getBoolean("screen_news_games_button",false)?View.VISIBLE:View.GONE);
       gamesButton.bringToFront();
     }
-    if(prompt!=null){prompt.setVisibility(View.VISIBLE);prompt.bringToFront();}
+    setTouchPromptVisible(!inManual());
 
     LinearLayout outer=new LinearLayout(this);
     outer.setOrientation(LinearLayout.VERTICAL);
     outer.setOnClickListener(v->openDisplayedNews());
-    outer.setPadding(dp(35),dp(105),dp(35),dp(65));
+    outer.setPadding(dp(35),dp(105),dp(35),dp(inManual()?85:65));
     Uri bgUri=newsBackgroundUri();
     if(bgUri!=null)try(InputStream in=getContentResolver().openInputStream(bgUri)){
       android.graphics.Bitmap bmp=android.graphics.BitmapFactory.decodeStream(in);
@@ -2346,7 +2684,7 @@ public class MainActivity extends Activity {
     bodyParams.topMargin=dp(20);outer.addView(body,bodyParams);
 
     screenNewsTitle=selected.title;
-    screenNewsBody=selected.description;
+    screenNewsBody=stripNewsFooter(selected.description);
     screenNewsText=new WebView(this);
     screenNewsText.setBackgroundColor(Color.TRANSPARENT);
     screenNewsText.getSettings().setJavaScriptEnabled(false);
@@ -2367,13 +2705,14 @@ public class MainActivity extends Activity {
     photoHolder.addView(photo,new FrameLayout.LayoutParams(-1,-1));
     loadNewsPhoto(photo,selected);
     loadFullNewsText(selected);
-    // Keep the animated touch prompt above the news card.
-    if(prompt!=null)prompt.bringToFront();
+    // The legacy animated prompt belongs exclusively to automatic playback.
+    setTouchPromptVisible(!inManual());
+    if(!inManual()&&prompt!=null)prompt.bringToFront();
     screenNewsPanel.setAlpha(0f);
     screenNewsPanel.animate().alpha(1f).setDuration(450).start();
     int seconds=Math.max(15,Math.min(300,getPreferences(0).getInt("screen_news_seconds",60)));
     handler.removeCallbacks(closeScreenNews);
-    handler.postDelayed(closeScreenNews,seconds*1000L);
+    if(!inManual())handler.postDelayed(closeScreenNews,seconds*1000L);
   }
   private void finishScreenNews(){
     if(!screenNewsShowing)return;
@@ -2383,10 +2722,12 @@ public class MainActivity extends Activity {
     handler.removeCallbacks(nextNewsPhoto);
     activeNewsPhotos.clear();activeNewsPhotoView=null;
     screenNewsPanel.setVisibility(View.GONE);
+    WebView oldNewsText=screenNewsText;
     screenNewsPanel.removeAllViews();
     screenNewsText=null;
-    if(prompt!=null)prompt.setVisibility(View.VISIBLE);
-    if(gamesButton!=null)gamesButton.setVisibility(enabled("games")?View.VISIBLE:View.GONE);
+    if(inManual()&&oldNewsText!=null)oldNewsText.destroy();
+    setTouchPromptVisible(!inManual());
+    if(gamesButton!=null)gamesButton.setVisibility(!inManual()&&enabled("games")?View.VISIBLE:View.GONE);
     updateSeasonVisibility();
     if(!siteOpen&&!birthdayShowing&&!silenceActive&&gameOverlay==null)playCurrent();
   }
@@ -2425,12 +2766,12 @@ public class MainActivity extends Activity {
       "Вибрати папку з новорічними відео"+(newYearFolder==null?" (не вибрано)":" (вибрано)"),
       (p.getBoolean("new_year_countdown",true)?"☑  ":"☐  ")+"Відлік до Нового року"
     };
-    new AlertDialog.Builder(this).setTitle("Сезонні ефекти")
+    new GlassBuilder().setTitle("Сезонні ефекти")
       .setItems(opts,(dialog,w)->{
         if(w==0){p.edit().putBoolean("season_enabled",!p.getBoolean("season_enabled",false)).apply();updateSeasonVisibility();seasonSettings();}
-        if(w==1)new AlertDialog.Builder(this).setTitle("Пора року").setSingleChoiceItems(seasons,choice,(d,n)->{p.edit().putInt("season_mode",n).apply();d.dismiss();seasonSettings();}).show();
-        if(w==2)new AlertDialog.Builder(this).setTitle("Кількість частинок").setSingleChoiceItems(densities,den,(d,n)->{p.edit().putInt("season_density",n).apply();d.dismiss();seasonSettings();}).show();
-        if(w==3)new AlertDialog.Builder(this).setTitle("Швидкість").setSingleChoiceItems(speeds,speed,(d,n)->{p.edit().putInt("season_speed",n).apply();d.dismiss();seasonSettings();}).show();
+        if(w==1)new GlassBuilder().setTitle("Пора року").setSingleChoiceItems(seasons,choice,(d,n)->{p.edit().putInt("season_mode",n).apply();d.dismiss();seasonSettings();}).show();
+        if(w==2)new GlassBuilder().setTitle("Кількість частинок").setSingleChoiceItems(densities,den,(d,n)->{p.edit().putInt("season_density",n).apply();d.dismiss();seasonSettings();}).show();
+        if(w==3)new GlassBuilder().setTitle("Швидкість").setSingleChoiceItems(speeds,speed,(d,n)->{p.edit().putInt("season_speed",n).apply();d.dismiss();seasonSettings();}).show();
         if(w==4){
           LinearLayout box=new LinearLayout(this);
           box.setOrientation(LinearLayout.VERTICAL);
@@ -2441,7 +2782,7 @@ public class MainActivity extends Activity {
           int savedSize=Math.max(50,Math.min(200,p.getInt("season_size",100)));
           sizeLabel.setText("Розмір: "+savedSize+"%");
           box.addView(sizeLabel);
-          SeekBar sizeBar=new SeekBar(this);
+          SeekBar sizeBar=new SeekBar(glassContext());
           sizeBar.setMax(150);
           sizeBar.setProgress(savedSize-50);
           box.addView(sizeBar);
@@ -2452,7 +2793,7 @@ public class MainActivity extends Activity {
             @Override public void onStartTrackingTouch(SeekBar bar){}
             @Override public void onStopTrackingTouch(SeekBar bar){}
           });
-          new AlertDialog.Builder(this).setTitle("Розмір сезонних частинок")
+          new GlassBuilder().setTitle("Розмір сезонних частинок")
             .setView(box)
             .setNeutralButton("100%",(d,buttonId)->{p.edit().putInt("season_size",100).apply();seasonSettings();})
             .setNegativeButton("Скасувати",(d,buttonId)->seasonSettings())
@@ -2512,7 +2853,7 @@ public class MainActivity extends Activity {
   private void scheduleSettings(){
     String[] opts={"Розклад привітань","Хвилина мовчання","Час бездіяльності",
       "Таймер бездіяльності у грі","Час зміни верхньої панелі"};
-    new AlertDialog.Builder(this).setTitle("Розклад та час").setItems(opts,(d,w)->{
+    new GlassBuilder().setTitle("Розклад та час").setItems(opts,(d,w)->{
       if(w==0)birthdaySettings();
       if(w==1)silenceSettings();
       if(w==2)mainIdleSettings();
@@ -2522,8 +2863,8 @@ public class MainActivity extends Activity {
   }
   private void mediaSettings(){
     boolean stretch=getPreferences(0).getBoolean("stretch_video",true);
-    String[] opts={"Розтягувати відео: "+(stretch?"увімкнено":"вимкнено"),"Регулювання звуку"};
-    new AlertDialog.Builder(this).setTitle("Звуки та відео").setItems(opts,(d,w)->{
+    String[] opts={(stretch?"☑  ":"☐  ")+"Розтягувати відео","Регулювання звуку"};
+    new GlassBuilder().setTitle("Звуки та відео").setItems(opts,(d,w)->{
       if(w==0){boolean on=!getPreferences(0).getBoolean("stretch_video",true);
         getPreferences(0).edit().putBoolean("stretch_video",on).apply();video.setStretchMode(on);layoutYoutube();
         mediaSettings();}
@@ -2836,12 +3177,13 @@ public class MainActivity extends Activity {
   }).start();}
   private String degrees(double v){return (v>0?"+":"")+Math.round(v);}
   private String symbol(int code){if(code==0)return "☀";if(code<=3)return "⛅";if(code<=48)return "☁";if(code<=67)return "🌧";if(code<=77)return "❄";return "🌦";}
-  @Override public void onBackPressed(){if(gameOverlay!=null){closeGames();return;}if(siteOpen){if(web.canGoBack()&&!"about:blank".equals(web.getUrl()))web.goBack();else showVideo();}else settings();}
+  @Override public void onBackPressed(){if(inManual()){finishManual(true);return;}if(silenceActive)return;if(gameOverlay!=null){closeGames();return;}if(siteOpen){if(web.canGoBack()&&!"about:blank".equals(web.getUrl()))web.goBack();else showVideo();}else settings();}
   @Override protected void onResume(){super.onResume();immersive();activityResumed=true;
     refreshYoutubeMode(false);
+    if(!inManual()&&!silenceActive&&!screenNewsShowing&&!birthdayShowing&&gameOverlay==null){updateVisibility();applyAlertAppearance();updateSeasonVisibility();}
     resumeYoutubeIfHome();
-    if(!youtubeReplacesBackground()&&!silenceActive&&!siteOpen&&!birthdayShowing&&gameOverlay==null&&!screenNewsShowing&&video!=null&&!playlist.isEmpty()&&!video.isPlaying())video.start();}
-  @Override protected void onPause(){activityResumed=false;syncYoutubePlayback();if(video!=null&&video.isPlaying())video.pause();super.onPause();}
+    if(!inManual()&&!youtubeReplacesBackground()&&!silenceActive&&!siteOpen&&!birthdayShowing&&gameOverlay==null&&!screenNewsShowing&&video!=null&&!playlist.isEmpty()&&!video.isPlaying())video.start();}
+  @Override protected void onPause(){activityResumed=false;if(inManual())finishManual(false);syncYoutubePlayback();if(video!=null&&video.isPlaying())video.pause();super.onPause();}
   @Override protected void onDestroy(){handler.removeCallbacks(newsPoll);handler.removeCallbacks(closeScreenNews);handler.removeCallbacks(nextNewsPhoto);unregisterUpdateReceiver();dismissUpdateProgress();handler.removeCallbacksAndMessages(null);
     activityResumed=false;endSilence();stopYoutube();handler.removeCallbacks(gameIdle);handler.removeCallbacks(tickerFrame);if(tickerText!=null)tickerText.clearAnimation();if(web!=null)web.destroy();if(alertWeb!=null)alertWeb.destroy();stopBirthdayMusic();stopGameSound();super.onDestroy();}
   // Ігри читають картинки з уже вибраної папки MalinForest через SAF.
@@ -2917,6 +3259,7 @@ public class MainActivity extends Activity {
     exit.setOnClickListener(v->closeGames());
   }
   private void openGameMenu(){
+    if(inManual()||silenceActive)return;
     if(siteOpen||birthdayShowing||dataFolder==null){
       if(dataFolder==null)Toast.makeText(this,"Спочатку виберіть папку MalinForest у налаштуваннях",Toast.LENGTH_LONG).show();
       return;
@@ -3129,25 +3472,25 @@ public class MainActivity extends Activity {
     scroll.addView(list);layout.addView(scroll,new LinearLayout.LayoutParams(-1,0,1));
     TextView heading=label("Тривалість одного привітання",16,true);layout.addView(heading);
     TextView duration=label("",16,false);duration.setGravity(Gravity.CENTER);layout.addView(duration);
-    SeekBar seek=new SeekBar(this);seek.setMax(11);seek.setProgress(birthdayDisplaySeconds()/10-1);
+    SeekBar seek=new SeekBar(glassContext());seek.setMax(11);seek.setProgress(birthdayDisplaySeconds()/10-1);
     layout.addView(seek);duration.setText(birthdayDurationLabel((seek.getProgress()+1)*10));
     seek.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener(){
       public void onProgressChanged(SeekBar b,int progress,boolean fromUser){duration.setText(birthdayDurationLabel((progress+1)*10));
         if(fromUser)getPreferences(0).edit().putInt("birthday_display_seconds",(progress+1)*10).apply();}
       public void onStartTrackingTouch(SeekBar b){}public void onStopTrackingTouch(SeekBar b){}
     });
-    TextView add=label("+",40,true);add.setTextColor(0xFF1769AA);add.setGravity(Gravity.CENTER);
+    TextView add=label("+",40,true);add.setTextColor(GLASS_ACCENT);add.setGravity(Gravity.CENTER);
     layout.addView(add,new LinearLayout.LayoutParams(-1,dp(65)));
-    AlertDialog dialog=new AlertDialog.Builder(this).setTitle("Розклад привітань")
+    AlertDialog dialog=new GlassBuilder().setTitle("Розклад привітань")
       .setView(layout).setNegativeButton("Закрити",null).create();
     Runnable refreshList=new Runnable(){@Override public void run(){
       list.removeAllViews();HashSet<String> disabled=disabledBirthdayTimes();
       for(String time:parseTimes(birthdayTimes())){
         LinearLayout row=new LinearLayout(MainActivity.this);row.setGravity(Gravity.CENTER_VERTICAL);
-        TextView clock=label(time,29,true);clock.setTextColor(Color.BLACK);clock.setPadding(dp(8),dp(10),dp(8),dp(10));
+        TextView clock=label(time,29,true);clock.setTextColor(GLASS_TEXT);clock.setPadding(dp(8),dp(10),dp(8),dp(10));
         row.addView(clock,new LinearLayout.LayoutParams(0,dp(70),1));
         clock.setOnClickListener(v->birthdayTimePicker(time,()->{dialog.dismiss();birthdaySettings();}));
-        Switch toggle=new Switch(MainActivity.this);toggle.setChecked(!disabled.contains(time));
+        Switch toggle=new Switch(glassContext());toggle.setChecked(!disabled.contains(time));styleGlassSwitch(toggle);
         toggle.setContentDescription("Увімкнути привітання о "+time);
         row.addView(toggle);toggle.setOnCheckedChangeListener((button,checked)->{
           HashSet<String> d=disabledBirthdayTimes();if(checked)d.remove(time);else d.add(time);
@@ -3161,13 +3504,13 @@ public class MainActivity extends Activity {
           getPreferences(0).edit().putString("birthday_times",TextUtils.join(",",times))
             .putString("birthday_disabled_times",TextUtils.join(",",d)).apply();run();
         });
-        list.addView(row);View line=new View(MainActivity.this);line.setBackgroundColor(0xFFE0E0E0);
+        list.addView(row);View line=new View(MainActivity.this);line.setBackgroundColor(0x30FFFFFF);
         list.addView(line,new LinearLayout.LayoutParams(-1,dp(1)));
       }
     }};
     refreshList.run();
     add.setOnClickListener(v->birthdayTimePicker(null,()->{dialog.dismiss();birthdaySettings();}));
-    dialog.show();
+    showGlass(dialog,false);
   }
   private String birthdayDurationLabel(int seconds){
     return seconds<60?seconds+" сек":seconds%60==0?(seconds/60)+" хв":(seconds/60)+" хв "+(seconds%60)+" сек";
@@ -3178,7 +3521,7 @@ public class MainActivity extends Activity {
     TextView label=label("Години                         Хвилини",15,false);
     label.setGravity(Gravity.CENTER);wrapper.addView(label);
     LinearLayout wheels=new LinearLayout(this);wheels.setGravity(Gravity.CENTER);
-    NumberPicker hours=new NumberPicker(this),minutes=new NumberPicker(this);
+    NumberPicker hours=new NumberPicker(glassContext()),minutes=new NumberPicker(glassContext());
     hours.setMinValue(0);hours.setMaxValue(23);hours.setFormatter(v->String.format(Locale.US,"%02d",v));
     minutes.setMinValue(0);minutes.setMaxValue(59);minutes.setFormatter(v->String.format(Locale.US,"%02d",v));
     hours.setWrapSelectorWheel(true);minutes.setWrapSelectorWheel(true);
@@ -3189,7 +3532,7 @@ public class MainActivity extends Activity {
     TextView colon=label(":",28,true);colon.setGravity(Gravity.CENTER);wheels.addView(colon);
     wheels.addView(minutes,new LinearLayout.LayoutParams(dp(105),dp(190)));
     wrapper.addView(wheels);
-    new AlertDialog.Builder(this).setTitle(oldTime==null?"Додати час":"Змінити час")
+    new GlassBuilder().setTitle(oldTime==null?"Додати час":"Змінити час")
       .setView(wrapper).setNegativeButton("Скасувати",null).setPositiveButton("Зберегти",(d,w)->{
         String value=String.format(Locale.US,"%02d:%02d",hours.getValue(),minutes.getValue());
         ArrayList<String> times=parseTimes(birthdayTimes());
@@ -3206,7 +3549,7 @@ public class MainActivity extends Activity {
       }).show();
   }
   private void checkBirthdays(){
-    if(silenceActive||!enabled("birthdays")||siteOpen||birthdayShowing||dataFolder==null)return;
+    if(inManual()||silenceActive||!enabled("birthdays")||siteOpen||birthdayShowing||dataFolder==null)return;
     Calendar c=Calendar.getInstance();int hour=c.get(Calendar.HOUR_OF_DAY),minute=c.get(Calendar.MINUTE);
     String hhmm=String.format(Locale.US,"%02d:%02d",hour,minute);
     boolean scheduled=parseTimes(birthdayTimes()).contains(hhmm)&&!disabledBirthdayTimes().contains(hhmm);
@@ -3301,17 +3644,39 @@ public class MainActivity extends Activity {
     pp.leftMargin=Math.round(left);pp.topMargin=Math.round(top+(1024f-height)*scale);
     target.addView(photo,pp);
   }
-  private void showNextBirthday(){if(youtubeMode()&&silenceActive){handler.postDelayed(this::showNextBirthday,1000);return;}if(siteOpen){stopBirthdayMusic();birthdayShowing=false;applyAlertAppearance();if(birthdayOverlay!=null){root.removeView(birthdayOverlay);birthdayOverlay=null;}updateSeasonVisibility();return;}if(birthdayQueueIndex>=birthdayQueue.size()){
+  // Підбираємо найбільший шрифт, за якого весь ПІБ поміщається у поле листівки.
+  // Вимірюємо сам TextView з фактичним шрифтом і переносами, без обмеження висоти.
+  private void fitBirthdayName(TextView name,int width,int height,float maxSizePx){
+    name.setMaxLines(Integer.MAX_VALUE);
+    name.setEllipsize(null);
+    name.setIncludeFontPadding(true);
+    int widthSpec=View.MeasureSpec.makeMeasureSpec(width,View.MeasureSpec.EXACTLY);
+    int heightSpec=View.MeasureSpec.makeMeasureSpec(0,View.MeasureSpec.UNSPECIFIED);
+    int lo=1,hi=Math.max(1,(int)Math.floor(maxSizePx)),best=1;
+    while(lo<=hi){
+      int size=lo+(hi-lo)/2;
+      name.setTextSize(android.util.TypedValue.COMPLEX_UNIT_PX,size);
+      name.measure(widthSpec,heightSpec);
+      android.text.Layout layout=name.getLayout();
+      boolean fits=layout!=null&&layout.getLineCount()<=3&&name.getMeasuredHeight()<=height;
+      if(fits){best=size;lo=size+1;}else{hi=size-1;}
+    }
+    name.setTextSize(android.util.TypedValue.COMPLEX_UNIT_PX,best);
+  }
+  private void showNextBirthday(){if(youtubeMode()&&silenceActive){handler.postDelayed(nextBirthdayCard,1000);return;}if(siteOpen){stopBirthdayMusic();birthdayShowing=false;applyAlertAppearance();if(birthdayOverlay!=null){root.removeView(birthdayOverlay);birthdayOverlay=null;}updateSeasonVisibility();return;}if(birthdayQueueIndex>=birthdayQueue.size()){
       if(birthdayOverlay!=null){root.removeView(birthdayOverlay);birthdayOverlay=null;}
       stopBirthdayMusic();birthdayShowing=false;applyAlertAppearance();updateSeasonVisibility();resumeYoutubeIfHome();if(!youtubeReplacesBackground()&&!siteOpen&&!screenNewsShowing&&!silenceActive&&gameOverlay==null&&video!=null&&!playlist.isEmpty())video.start();return;}
     birthdayShowing=true;syncYoutubePlayback();applyAlertAppearance();updateSeasonVisibility();if(video!=null&&video.isPlaying())video.pause();
     startBirthdayMusic();
     currentBirthdayDeferred=birthdayDeferred.size()>birthdayQueueIndex&&birthdayDeferred.get(birthdayQueueIndex);
-    Person p=birthdayQueue.get(birthdayQueueIndex++);int age=Calendar.getInstance().get(Calendar.YEAR)-p.year;
+    Person p=birthdayQueue.get(birthdayQueueIndex++);int age=(inManual()?nextBirthdayDate(p).get(Calendar.YEAR):Calendar.getInstance().get(Calendar.YEAR))-p.year;
     boolean jubilee=age>=25&&age%5==0;
     if(birthdayOverlay!=null)root.removeView(birthdayOverlay);
     birthdayOverlay=new FrameLayout(this);birthdayOverlay.setBackgroundColor(Color.BLACK);
-    root.addView(birthdayOverlay,new FrameLayout.LayoutParams(-1,-1));
+    if(inManual())birthdayOverlay.setClickable(true);
+    FrameLayout.LayoutParams cardParams=new FrameLayout.LayoutParams(-1,-1);
+    if(inManual())cardParams.bottomMargin=dp(64);
+    root.addView(birthdayOverlay,cardParams);
     if(topPanel!=null)topPanel.bringToFront();
     Uri img=dataFile(jubilee?"jubilee.png":"birthday.png");
     if(img!=null){try{ImageView view=new ImageView(this);view.setImageURI(img);view.setScaleType(ImageView.ScaleType.FIT_CENTER);
@@ -3330,16 +3695,18 @@ public class MainActivity extends Activity {
        if(img!=null&&enabled(jubilee?"jubilee_photos":"birthday_photos"))addGreetingPhoto(target,p,jubilee,scale,left,top);
        // Звичайна листівка: світле поле приблизно x=575..1460, y=390..705.
        // Ювілейна: x=390..1450, y=520..810.
-       int x=jubilee?490:630, y=jubilee?(currentBirthdayDeferred?520:535):470, bw=jubilee?860:770, bh=jubilee?(currentBirthdayDeferred?130:148):130;
+       // Звичайна листівка: використовуємо більшу частину світлого поля;
+       // для відкладеного привітання залишаємо місце під фактичну дату.
+       int x=jubilee?490:590, y=jubilee?(currentBirthdayDeferred?520:535):425;
+       int bw=jubilee?860:830, bh=jubilee?(currentBirthdayDeferred?130:148):(currentBirthdayDeferred?160:250);
        TextView name=label(p.name,28,true);
        name.setBackground(null);
        name.setForeground(null);
-       if(jubilee)name.setIncludeFontPadding(false);
-       name.setTextColor(0xFF51331B);name.setGravity(Gravity.CENTER);name.setMaxLines(2);
-       float base=p.name.length()>35?43:p.name.length()>25?52:62;
-       if(jubilee)base=Math.min(base,currentBirthdayDeferred?52:58);
-       name.setTextSize(android.util.TypedValue.COMPLEX_UNIT_PX,base*scale);
-       FrameLayout.LayoutParams np=new FrameLayout.LayoutParams(Math.round(bw*scale),Math.round(bh*scale));
+       name.setTextColor(0xFF51331B);name.setGravity(Gravity.CENTER);
+       float base=jubilee?(currentBirthdayDeferred?52:58):62;
+       int nameWidth=Math.max(1,Math.round(bw*scale)),nameHeight=Math.max(1,Math.round(bh*scale));
+       fitBirthdayName(name,nameWidth,nameHeight,base*scale);
+       FrameLayout.LayoutParams np=new FrameLayout.LayoutParams(nameWidth,nameHeight);
        np.leftMargin=Math.round(left+x*scale);np.topMargin=Math.round(top+y*scale);
        target.addView(name,np);
        if(currentBirthdayDeferred){
@@ -3366,7 +3733,7 @@ public class MainActivity extends Activity {
          target.addView(ageView,ap);
        }
      });
-    handler.postDelayed(this::showNextBirthday,birthdayDisplaySeconds()*1000L);
+    if(!inManual())handler.postDelayed(nextBirthdayCard,birthdayDisplaySeconds()*1000L);
   }
 
 
