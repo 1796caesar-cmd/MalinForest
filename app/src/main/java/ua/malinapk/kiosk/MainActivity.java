@@ -67,6 +67,11 @@ public class MainActivity extends Activity {
   private LinearLayout topPanel;
   private TextView gamesButton, gameTimerLabel;
   private int gameMode=-1, gameLives=3, gameIndex=0;
+  private static final int DIFFERENCES_MODE=3;
+  private static final String[] GAME_NAMES={"Де я росту?","Де я живу?","Їстівний чи неїстівний?","Знайди відмінності"};
+  private static final String[] GAME_KEYS={"game_trees_enabled","game_animals_enabled","game_mushrooms_enabled","game_differences_enabled"};
+  private ArrayList<DifferenceGameView.Level> differenceLevels;
+  private Bitmap gameBackgroundBitmap, newsBackgroundBitmap;
   private long gameLastTouch=0;
   private boolean gameFinished=false, gameBusy=false;
   private final ArrayList<String> gameQueue=new ArrayList<>(), remainingTrees=new ArrayList<>();
@@ -180,6 +185,9 @@ public class MainActivity extends Activity {
   private String birthdayDetail(Person p){String pos=p.position==null?"":p.position.trim(),dep=p.department==null?"":p.department.trim();return pos.isEmpty()?dep:(dep.isEmpty()?pos:pos+" • "+dep);}
   private String birthdayEntry(Person p,boolean monthly){String first=(monthly?String.format(new Locale("uk","UA"),"%02d.%02d ● ",p.day,p.month):"")+p.name;String detail=birthdayDetail(p);return detail.isEmpty()?first:first+"\n"+detail;}
   private boolean enabled(String key){return getPreferences(0).getBoolean(key,!"birthday_photos".equals(key));}
+  private boolean gameEnabled(int mode){return mode>=0&&mode<GAME_KEYS.length&&enabled(GAME_KEYS[mode]);}
+  private int enabledGameCount(){int count=0;for(int i=0;i<GAME_KEYS.length;i++)if(gameEnabled(i))count++;return count;}
+  private boolean gamesAvailable(){return enabled("games")&&enabledGameCount()>0;}
   private boolean anyTicker(){return (!youtubeReplacesBackground()&&enabled("news")&&!cachedNews.isEmpty())||enabled("facts");}
 
   private final Runnable idle=()->{if(siteOpen&&System.currentTimeMillis()-lastTouch>=timeout)showVideo();};
@@ -714,7 +722,8 @@ public class MainActivity extends Activity {
   }
   private void updateVisibility(){
     if(bottomPanel!=null)bottomPanel.setVisibility(!inManual()&&!siteOpen&&anyTicker()?View.VISIBLE:View.GONE);
-    if(gamesButton!=null)gamesButton.setVisibility(!inManual()&&!siteOpen&&enabled("games")?View.VISIBLE:View.GONE);
+    if(gamesButton!=null)gamesButton.setVisibility(!inManual()&&!siteOpen&&gamesAvailable()&&
+      (!screenNewsShowing||getPreferences(0).getBoolean("screen_news_games_button",false))?View.VISIBLE:View.GONE);
     // Keep the current top item until its scheduled rotation.
     if(tickerViewport!=null){handler.removeCallbacks(tickerFrame);tickerText.clearAnimation();tickerRunning=false;currentCategory="";categoryIndex=0;if(anyTicker())tickerViewport.post(this::startTicker);}
   }
@@ -795,7 +804,7 @@ public class MainActivity extends Activity {
     web.onPause();web.setVisibility(View.GONE);videoLayer.setVisibility(View.VISIBLE);
     updateSeasonVisibility();
     applyAlertAppearance(); // Повертаємо карту лише в режимі відео.
-    bottomPanel.setVisibility(anyTicker()?View.VISIBLE:View.GONE);if(gamesButton!=null)gamesButton.setVisibility(enabled("games")?View.VISIBLE:View.GONE);
+    bottomPanel.setVisibility(anyTicker()?View.VISIBLE:View.GONE);if(gamesButton!=null)gamesButton.setVisibility(gamesAvailable()?View.VISIBLE:View.GONE);
     LinearLayout top=topPanel;
     top.setBackgroundColor(0x99142A20);
     web.loadUrl("about:blank");web.onResume();
@@ -971,8 +980,26 @@ public class MainActivity extends Activity {
   private void stopGameSound(){if(gameSound!=null){try{gameSound.stop();}catch(Exception ignored){}
     try{gameSound.release();}catch(Exception ignored){}gameSound=null;}}
   private void playGameSound(boolean correct){
-    stopGameSound();Uri file=gameFile("Games",correct?"correct.mp3":"wrong.mp3");if(file==null)return;
-    try{MediaPlayer mp=new MediaPlayer();gameSound=mp;mp.setDataSource(this,file);
+    stopGameSound();if(silenceActive)return;
+    String name=correct?"correct.mp3":"wrong.mp3";
+    try{
+      MediaPlayer mp=new MediaPlayer();gameSound=mp;
+      try(android.content.res.AssetFileDescriptor afd=getAssets().openFd("Games/"+name)){
+        mp.setDataSource(afd.getFileDescriptor(),afd.getStartOffset(),afd.getLength());
+      }catch(Exception assetError){
+        // The compressed-asset fallback still works with no external folder.
+        mp.reset();
+        try{
+          File cached=new File(getCacheDir(),"mf_game_"+name);
+          try(InputStream in=getAssets().open("Games/"+name);FileOutputStream out=new FileOutputStream(cached)){
+            byte[] buffer=new byte[4096];int n;while((n=in.read(buffer))!=-1)out.write(buffer,0,n);
+          }
+          mp.setDataSource(cached.getAbsolutePath());
+        }catch(Exception bundledError){
+          Uri file=gameFile("Games",name);if(file==null){stopGameSound();return;}
+          mp.reset();mp.setDataSource(this,file);
+        }
+      }
       float v=getPreferences(0).getInt("game_volume",70)/100f;mp.setVolume(v,v);
       mp.setOnCompletionListener(done->{if(gameSound==done)stopGameSound();});
       mp.prepare();mp.start();
@@ -1715,17 +1742,19 @@ public class MainActivity extends Activity {
     }).setNegativeButton("Назад",(d,w)->settings()).show();
   }
   private void elementsSettings(){
-    String[] names={"Кнопка інтерактивних ігор","Налаштування карти","Іменинники",
+    String[] names={"Ігри","Налаштування карти","Іменинники",
       "Фото на ДН","Фото на ювілей","Свята","Онлайн-новини","Факти з Excel","Сезонні ефекти","Новини між відео","Швидкість стрічки","Новорічні відео з YouTube"};
-    String[] keys={"games",null,"birthdays","birthday_photos","jubilee_photos","holidays","news","facts",null,null,null,null};
+    String[] keys={null,null,"birthdays","birthday_photos","jubilee_photos","holidays","news","facts",null,null,null,null};
     String[] opts=new String[names.length];
     for(int i=0;i<names.length;i++){
+      if(i==0){opts[i]=names[i]+(enabled("games")?" ("+enabledGameCount()+" з "+GAME_NAMES.length+")":" (вимкнено)")+"  ›";continue;}
       if(i==11){opts[i]=(youtubeEnabled()?"☑  ":"☐  ")+names[i]+"  ›";continue;}
       if(keys[i]==null){opts[i]=names[i]+"  ›";continue;}
       opts[i]=(enabled(keys[i])?"☑  ":"☐  ")+names[i];
     }
     new GlassBuilder().setTitle("Відображення елементів")
       .setItems(opts,(d,w)->{
+        if(w==0){gamesSettings();return;}
         if(w==1){alertSettings();return;}
         if(w==8){seasonSettings();return;}
         if(w==9){screenNewsSettings();return;}
@@ -1737,6 +1766,17 @@ public class MainActivity extends Activity {
   }
 
 
+
+  private void gamesSettings(){
+    String[] labels=new String[GAME_NAMES.length+1];
+    labels[0]=(enabled("games")?"☑  ":"☐  ")+"Кнопка інтерактивних ігор";
+    for(int i=0;i<GAME_NAMES.length;i++)labels[i+1]=(gameEnabled(i)?"☑  ":"☐  ")+GAME_NAMES[i];
+    new GlassBuilder().setTitle("Ігри").setItems(labels,(d,w)->{
+      String key=w==0?"games":GAME_KEYS[w-1];
+      getPreferences(0).edit().putBoolean(key,!enabled(key)).apply();
+      updateVisibility();gamesSettings();
+    }).setNegativeButton("Назад",(d,w)->elementsSettings()).show();
+  }
 
   // Independent YouTube mode; the user's local folders and news settings are preserved.
   private boolean youtubeMode(){return youtubeActive;}
@@ -2115,7 +2155,7 @@ public class MainActivity extends Activity {
         }else if(which==4){
           p.edit().putBoolean("screen_news_games_button",!p.getBoolean("screen_news_games_button",false)).apply();
           if(screenNewsShowing&&gamesButton!=null)
-            gamesButton.setVisibility(enabled("games")&&p.getBoolean("screen_news_games_button",false)?View.VISIBLE:View.GONE);
+            gamesButton.setVisibility(gamesAvailable()&&p.getBoolean("screen_news_games_button",false)?View.VISIBLE:View.GONE);
           screenNewsSettings();
         }else if(which==5){
           refreshScreenNews();loadNews();Toast.makeText(this,"Оновлюємо новини…",Toast.LENGTH_SHORT).show();
@@ -2649,7 +2689,7 @@ public class MainActivity extends Activity {
     screenNewsPanel.setOnClickListener(v->openDisplayedNews());
     updateSeasonVisibility();
     if(gamesButton!=null){
-      gamesButton.setVisibility(!inManual()&&enabled("games")&&getPreferences(0).getBoolean("screen_news_games_button",false)?View.VISIBLE:View.GONE);
+      gamesButton.setVisibility(!inManual()&&gamesAvailable()&&getPreferences(0).getBoolean("screen_news_games_button",false)?View.VISIBLE:View.GONE);
       gamesButton.bringToFront();
     }
     setTouchPromptVisible(!inManual());
@@ -2658,16 +2698,20 @@ public class MainActivity extends Activity {
     outer.setOrientation(LinearLayout.VERTICAL);
     outer.setOnClickListener(v->openDisplayedNews());
     outer.setPadding(dp(35),dp(105),dp(35),dp(inManual()?85:65));
-    Uri bgUri=newsBackgroundUri();
-    if(bgUri!=null)try(InputStream in=getContentResolver().openInputStream(bgUri)){
-      android.graphics.Bitmap bmp=android.graphics.BitmapFactory.decodeStream(in);
-      if(bmp!=null){
-        ImageView background=new ImageView(this);
-        background.setImageBitmap(bmp);
-        background.setScaleType(ImageView.ScaleType.CENTER_CROP);
-        screenNewsPanel.addView(background,new FrameLayout.LayoutParams(-1,-1));
-      }
-    }catch(Exception ignored){}
+    if(newsBackgroundBitmap==null)newsBackgroundBitmap=bundledBitmap("News/background.png");
+    if(newsBackgroundBitmap==null){
+      // Older installations can still use their external background if the APK asset is unavailable.
+      Uri bgUri=newsBackgroundUri();
+      if(bgUri!=null)try(InputStream in=getContentResolver().openInputStream(bgUri)){
+        newsBackgroundBitmap=BitmapFactory.decodeStream(in);
+      }catch(Exception ignored){}
+    }
+    if(newsBackgroundBitmap!=null){
+      ImageView background=new ImageView(this);
+      background.setImageBitmap(newsBackgroundBitmap);
+      background.setScaleType(ImageView.ScaleType.CENTER_CROP);
+      screenNewsPanel.addView(background,new FrameLayout.LayoutParams(-1,-1));
+    }
     View shade=new View(this);shade.setBackgroundColor(0xB510261B);
     screenNewsPanel.addView(shade,new FrameLayout.LayoutParams(-1,-1));
     screenNewsPanel.addView(outer,new FrameLayout.LayoutParams(-1,-1));
@@ -2727,7 +2771,7 @@ public class MainActivity extends Activity {
     screenNewsText=null;
     if(inManual()&&oldNewsText!=null)oldNewsText.destroy();
     setTouchPromptVisible(!inManual());
-    if(gamesButton!=null)gamesButton.setVisibility(!inManual()&&enabled("games")?View.VISIBLE:View.GONE);
+    if(gamesButton!=null)gamesButton.setVisibility(!inManual()&&gamesAvailable()?View.VISIBLE:View.GONE);
     updateSeasonVisibility();
     if(!siteOpen&&!birthdayShowing&&!silenceActive&&gameOverlay==null)playCurrent();
   }
@@ -3186,7 +3230,7 @@ public class MainActivity extends Activity {
   @Override protected void onPause(){activityResumed=false;if(inManual())finishManual(false);syncYoutubePlayback();if(video!=null&&video.isPlaying())video.pause();super.onPause();}
   @Override protected void onDestroy(){handler.removeCallbacks(newsPoll);handler.removeCallbacks(closeScreenNews);handler.removeCallbacks(nextNewsPhoto);unregisterUpdateReceiver();dismissUpdateProgress();handler.removeCallbacksAndMessages(null);
     activityResumed=false;endSilence();stopYoutube();handler.removeCallbacks(gameIdle);handler.removeCallbacks(tickerFrame);if(tickerText!=null)tickerText.clearAnimation();if(web!=null)web.destroy();if(alertWeb!=null)alertWeb.destroy();stopBirthdayMusic();stopGameSound();super.onDestroy();}
-  // Ігри читають картинки з уже вибраної папки MalinForest через SAF.
+  // Зовнішня папка залишається для фото ювілярів, хвилини мовчання та резервного читання старих ресурсів.
   private Uri gameFile(String... parts){
     if(dataFolder==null)return null;
     try{
@@ -3203,12 +3247,24 @@ public class MainActivity extends Activity {
       return DocumentsContract.buildDocumentUriUsingTree(dataFolder,parent);
     }catch(Exception ignored){return null;}
   }
+  private Bitmap bundledBitmap(String path){
+    try(InputStream in=getAssets().open(path)){return BitmapFactory.decodeStream(in);}
+    catch(Exception ignored){return null;}
+  }
   private ImageView gameImage(String... path){
     ImageView iv=new ImageView(this);iv.setScaleType(ImageView.ScaleType.FIT_CENTER);
-    Uri uri=gameFile(path);
-    if(uri!=null){try(InputStream in=getContentResolver().openInputStream(uri)){
-      if(in!=null)iv.setImageBitmap(BitmapFactory.decodeStream(in));
-    }catch(Exception ignored){}}
+    String asset=TextUtils.join("/",path);
+    boolean isBackground="Games/background.png".equals(asset);
+    Bitmap bitmap=isBackground?gameBackgroundBitmap:null;
+    if(bitmap==null)bitmap=bundledBitmap(asset);
+    if(bitmap==null){
+      Uri uri=gameFile(path);
+      if(uri!=null)try(InputStream in=getContentResolver().openInputStream(uri)){
+        if(in!=null)bitmap=BitmapFactory.decodeStream(in);
+      }catch(Exception ignored){}
+    }
+    if(isBackground)gameBackgroundBitmap=bitmap;
+    if(bitmap!=null)iv.setImageBitmap(bitmap);
     return iv;
   }
   private final String[] treeNames={"дуб","клен","сосна","ялина","каштан","береза","вільха","туя","ялівець"};
@@ -3247,7 +3303,7 @@ public class MainActivity extends Activity {
     if(gameOverlay!=null){root.removeView(gameOverlay);gameOverlay=null;}
     applyAlertAppearance(); // Після виходу повертаємо карту лише до відео.
     updateSeasonVisibility();
-    gameMode=-1;gameTimerLabel=null;gameFinished=false;gameBusy=false;
+    gameMode=-1;gameTimerLabel=null;gameFinished=false;gameBusy=false;differenceLevels=null;
     if(topPanel!=null)topPanel.setVisibility(View.VISIBLE);
     resumeYoutubeIfHome();
     if(!youtubeReplacesBackground()&&!siteOpen&&!screenNewsShowing&&!birthdayShowing&&!silenceActive&&video!=null&&!playlist.isEmpty())video.start();
@@ -3259,11 +3315,8 @@ public class MainActivity extends Activity {
     exit.setOnClickListener(v->closeGames());
   }
   private void openGameMenu(){
-    if(inManual()||silenceActive)return;
-    if(siteOpen||birthdayShowing||dataFolder==null){
-      if(dataFolder==null)Toast.makeText(this,"Спочатку виберіть папку MalinForest у налаштуваннях",Toast.LENGTH_LONG).show();
-      return;
-    }
+    // All four games can open even when the external MalinForest folder is not selected.
+    if(inManual()||silenceActive||siteOpen||birthdayShowing||!gamesAvailable())return;
     if(video!=null&&video.isPlaying())video.pause();
     gameMode=-1;gameShell();syncYoutubePlayback();
     TextView title=gameText("ІНТЕРАКТИВНІ ІГРИ",32,Color.WHITE);
@@ -3272,23 +3325,33 @@ public class MainActivity extends Activity {
     LinearLayout cards=new LinearLayout(this);cards.setGravity(Gravity.CENTER);cards.setPadding(dp(20),dp(8),dp(20),dp(8));
     FrameLayout.LayoutParams cp=new FrameLayout.LayoutParams(-1,-1);cp.topMargin=dp(145);cp.bottomMargin=dp(90);
     gameOverlay.addView(cards,cp);
-    String[] names={"Де я росту?","Де я живу?","Їстівний чи неїстівний?"};
-    String[][] images={{"Games","DeYaRostu","Дерева","дуб.jpg"},{"Games","DeYaZhyvu","Тварини","лисиця.jpg"},{"Games","Gruby","Гриби","білий гриб.jpg"}};
-    for(int i=0;i<3;i++){
+    String[][] images={{"Games","DeYaRostu","Дерева","дуб.jpg"},{"Games","DeYaZhyvu","Тварини","лисиця.jpg"},{"Games","Gruby","Гриби","білий гриб.jpg"},{"Games","Differences","pair-1.webp"}};
+    int visible=enabledGameCount();
+    int width=root.getWidth()>0?root.getWidth():getResources().getDisplayMetrics().widthPixels;
+    int cardWidth=Math.min(dp(350),Math.max(1,(width-dp(40)-dp(16)*visible)/Math.max(1,visible)));
+    for(int i=0;i<GAME_NAMES.length;i++){
+      if(!gameEnabled(i))continue;
       final int mode=i;
       LinearLayout card=new LinearLayout(this);card.setOrientation(LinearLayout.VERTICAL);card.setPadding(dp(8),dp(8),dp(8),dp(8));
       card.setBackground(bg(0xEAE5F3DC,18));
-      LinearLayout.LayoutParams p=new LinearLayout.LayoutParams(0,-1,1);p.setMargins(dp(8),0,dp(8),0);cards.addView(card,p);
+      LinearLayout.LayoutParams p=new LinearLayout.LayoutParams(cardWidth,-1);p.setMargins(dp(8),0,dp(8),0);cards.addView(card,p);
       ImageView image=gameImage(images[i]);card.addView(image,new LinearLayout.LayoutParams(-1,0,1));
-      TextView text=gameText(names[i],22,0xFF173F28);text.setShadowLayer(0,0,0,0);
+      TextView text=gameText(GAME_NAMES[i],22,0xFF173F28);text.setShadowLayer(0,0,0,0);text.setMaxLines(2);
+      if(Build.VERSION.SDK_INT>=26)text.setAutoSizeTextTypeUniformWithConfiguration(12,22,1,android.util.TypedValue.COMPLEX_UNIT_SP);
       card.addView(text,new LinearLayout.LayoutParams(-1,dp(66)));
       card.setOnClickListener(v->startGame(mode));
     }
     gameExitButton();
   }
   private void startGame(int mode){
+    if(inManual()||silenceActive||!enabled("games")||!gameEnabled(mode))return;
     gameMode=mode;gameLives=3;gameIndex=0;gameFinished=false;gameBusy=false;
-    gameQueue.clear();remainingTrees.clear();
+    gameQueue.clear();remainingTrees.clear();differenceLevels=null;
+    if(mode==DIFFERENCES_MODE){
+      try{differenceLevels=DifferenceGameView.readLevels(this);}
+      catch(Exception e){Toast.makeText(this,"Не вдалося відкрити завдання гри",Toast.LENGTH_LONG).show();openGameMenu();return;}
+      showDifferenceRound();return;
+    }
     if(mode==0){gameQueue.addAll(Arrays.asList(treeNames));remainingTrees.addAll(Arrays.asList(treeNames));Collections.shuffle(remainingTrees,gameRandom);}
     else if(mode==1)gameQueue.addAll(Arrays.asList(animalNames));
     else gameQueue.addAll(Arrays.asList(mushroomNames));
@@ -3297,10 +3360,10 @@ public class MainActivity extends Activity {
   }
   private void showGameRound(){
     if(gameMode<0)return;
+    if(gameMode==DIFFERENCES_MODE){showDifferenceRound();return;}
     if(gameIndex>=gameQueue.size()||gameLives<=0){showGameEnd();return;}
     gameBusy=false;gameShell();
-    String[] names={"Де я росту?","Де я живу?","Їстівний чи неїстівний?"};
-    TextView title=gameText(names[gameMode],30,Color.WHITE);
+    TextView title=gameText(GAME_NAMES[gameMode],30,Color.WHITE);
     FrameLayout.LayoutParams tp=new FrameLayout.LayoutParams(-1,dp(50),Gravity.TOP);tp.topMargin=dp(14);tp.leftMargin=dp(125);tp.rightMargin=dp(145);
     gameOverlay.addView(title,tp);
     StringBuilder heartsText=new StringBuilder();for(int k=0;k<gameLives;k++)heartsText.append("❤ ");for(int k=gameLives;k<3;k++)heartsText.append("♡ ");
@@ -3359,6 +3422,7 @@ public class MainActivity extends Activity {
   private void gameAnswer(boolean correct,String item,TextView feedback){
     if(gameBusy||gameFinished)return;
     gameBusy=true;playGameSound(correct);
+    final FrameLayout answerOverlay=gameOverlay;final int answerMode=gameMode;
     if(correct){
       feedback.setText("Вірно! 🎉");feedback.setTextColor(0xFFB8FF92);
       for(int i=0;i<15;i++){
@@ -3370,16 +3434,17 @@ public class MainActivity extends Activity {
       }
       if(gameMode==0)remainingTrees.remove(item);
       gameIndex++;
-      handler.postDelayed(()->{if(gameOverlay!=null&&gameMode>=0)showGameRound();},1250);
+      handler.postDelayed(()->{if(gameOverlay==answerOverlay&&gameMode==answerMode)showGameRound();},1250);
     }else{
       gameLives--;feedback.setText("Невірно, спробуй ще раз");feedback.setTextColor(0xFFFFE7A8);
-      if(gameLives==0)handler.postDelayed(()->{if(gameOverlay!=null&&gameMode>=0)showGameEnd();},1200);
-      else handler.postDelayed(()->{if(gameOverlay!=null&&gameMode>=0)showGameRound();},950);
+      if(gameLives==0)handler.postDelayed(()->{if(gameOverlay==answerOverlay&&gameMode==answerMode)showGameEnd();},1200);
+      else handler.postDelayed(()->{if(gameOverlay==answerOverlay&&gameMode==answerMode)showGameRound();},950);
     }
   }
   private void showGameEnd(){
     gameFinished=true;gameShell();
-    TextView msg=gameText(gameLives==0?"Гру завершено":"Молодець! Усі відповіді правильні!",30,Color.WHITE);
+    String endMessage=gameMode==DIFFERENCES_MODE?"Вітаємо! Знайдено всі 25 відмінностей!":gameLives==0?"Гру завершено":"Молодець! Усі відповіді правильні!";
+    TextView msg=gameText(endMessage,30,Color.WHITE);
     FrameLayout.LayoutParams mp=new FrameLayout.LayoutParams(-1,dp(95),Gravity.CENTER);gameOverlay.addView(msg,mp);
     LinearLayout buttons=new LinearLayout(this);buttons.setGravity(Gravity.CENTER);
     FrameLayout.LayoutParams bp=new FrameLayout.LayoutParams(-1,dp(80),Gravity.BOTTOM);bp.bottomMargin=dp(65);gameOverlay.addView(buttons,bp);
@@ -3388,6 +3453,68 @@ public class MainActivity extends Activity {
     retry.setOnClickListener(v->startGame(gameMode));
     gameExitButton();
   }
+  private void showDifferenceRound(){
+    if(gameMode!=DIFFERENCES_MODE||differenceLevels==null)return;
+    if(gameIndex>=differenceLevels.size()){showGameEnd();return;}
+    gameBusy=false;gameFinished=false;gameShell();
+    final FrameLayout round=gameOverlay;
+    final int roundIndex=gameIndex;
+    final DifferenceGameView.Level level=differenceLevels.get(roundIndex);
+    LinearLayout body=new LinearLayout(this);body.setOrientation(LinearLayout.VERTICAL);
+    body.setGravity(Gravity.CENTER);body.setPadding(dp(12),0,dp(12),0);
+    FrameLayout.LayoutParams bp=new FrameLayout.LayoutParams(-1,-1);
+    bp.topMargin=dp(90);bp.bottomMargin=dp(72);
+    round.addView(body,bp);
+    LinearLayout heading=new LinearLayout(this);heading.setGravity(Gravity.CENTER_VERTICAL);
+    body.addView(heading,new LinearLayout.LayoutParams(-1,dp(46)));
+    TextView title=gameText("Завдання "+(roundIndex+1)+"/"+differenceLevels.size()+"  •  "+level.title,22,Color.WHITE);
+    title.setMaxLines(2);
+    if(Build.VERSION.SDK_INT>=26)title.setAutoSizeTextTypeUniformWithConfiguration(12,22,1,android.util.TypedValue.COMPLEX_UNIT_SP);
+    heading.addView(title,new LinearLayout.LayoutParams(0,-1,1));
+    TextView score=gameText("Знайдено: 0 / 5",22,0xFFB8FF92);
+    heading.addView(score,new LinearLayout.LayoutParams(dp(220),-1));
+    TextView feedback=gameText("Натискай на відмінності на будь-якій картинці",17,Color.WHITE);feedback.setMaxLines(2);
+    TextView next=gameButton(roundIndex+1==differenceLevels.size()?"Підсумок":"Наступне завдання",0xE327743B);
+    next.setEnabled(false);next.setAlpha(.5f);
+    int screenWidth=round.getWidth()>0?round.getWidth():getResources().getDisplayMetrics().widthPixels;
+    int actionWidth=Math.min(dp(260),Math.max(1,(screenWidth-dp(42))/2));
+    if(Build.VERSION.SDK_INT>=26)next.setAutoSizeTextTypeUniformWithConfiguration(11,21,1,android.util.TypedValue.COMPLEX_UNIT_SP);
+    next.setMaxLines(2);
+    FrameLayout.LayoutParams np=new FrameLayout.LayoutParams(actionWidth,dp(52),Gravity.BOTTOM|Gravity.LEFT);
+    np.bottomMargin=dp(12);np.leftMargin=dp(14);
+    round.addView(next,np);
+    try{
+      DifferenceGameView puzzle=new DifferenceGameView(this,level,(result,found,total)->{
+        if(gameOverlay!=round||gameMode!=DIFFERENCES_MODE||silenceActive||gameIndex!=roundIndex)return;
+        score.setText("Знайдено: "+found+" / "+total);
+        if(result==DifferenceGameView.CORRECT){
+          playGameSound(true);feedback.setTextColor(0xFFB8FF92);
+          feedback.setText(found==total?"Молодець! Усі відмінності знайдено!":"Вірно! Шукай далі.");
+          if(found==total){next.setEnabled(true);next.setAlpha(1f);}
+        }else if(result==DifferenceGameView.MISS){
+          playGameSound(false);feedback.setTextColor(0xFFFFD7B0);feedback.setText("Тут немає відмінності. Спробуй ще!");
+        }else{
+          feedback.setTextColor(Color.WHITE);feedback.setText("Цю відмінність уже знайдено.");
+        }
+      });
+      body.addView(puzzle,new LinearLayout.LayoutParams(-1,0,1f));
+      body.addView(feedback,new LinearLayout.LayoutParams(-1,dp(36)));
+    }catch(Exception e){
+      Toast.makeText(this,"Не вдалося завантажити картинку гри",Toast.LENGTH_LONG).show();
+      openGameMenu();return;
+    }
+    next.setOnClickListener(v->{if(gameOverlay==round&&gameMode==DIFFERENCES_MODE&&!silenceActive&&gameIndex==roundIndex&&next.isEnabled()){
+      gameIndex++;showDifferenceRound();
+    }});
+    // Keep both bottom actions clear of the pictures and each other, even on a small screen.
+    TextView exit=gameButton("Завершити гру",0xDDAC2929);
+    if(Build.VERSION.SDK_INT>=26)exit.setAutoSizeTextTypeUniformWithConfiguration(11,21,1,android.util.TypedValue.COMPLEX_UNIT_SP);
+    exit.setMaxLines(2);
+    FrameLayout.LayoutParams ep=new FrameLayout.LayoutParams(actionWidth,dp(52),Gravity.BOTTOM|Gravity.RIGHT);
+    ep.bottomMargin=dp(12);ep.rightMargin=dp(14);round.addView(exit,ep);
+    exit.setOnClickListener(v->closeGames());
+  }
+
   // Читаємо XLSX як стандартний ZIP/XML без сторонніх залежностей.
   private Uri dataFile(String name){
     if(dataFolder==null)return null;
