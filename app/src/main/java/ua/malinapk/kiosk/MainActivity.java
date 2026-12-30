@@ -61,6 +61,16 @@ public class MainActivity extends Activity {
   private WebView alertWeb;
   private TextView alertCaption;
   private boolean alertEditing=false;
+  private TextView alertMoveHandle,alertResizeHandle,alertFinishHandle;
+  private static final long ALERT_EDIT_DURATION_MS=60000L;
+  private long alertEditDeadline=0;
+  private final Runnable alertEditTick=new Runnable(){@Override public void run(){
+    if(!alertEditing)return;
+    long remaining=alertEditDeadline-SystemClock.elapsedRealtime();
+    if(remaining<=0){stopAlertEditing(true);return;}
+    if(alertFinishHandle!=null)alertFinishHandle.setText("Готово · "+((remaining+999)/1000)+" с");
+    handler.postDelayed(this,Math.min(1000L,remaining));
+  }};
   private int alertLoadedSource=-1,alertLoadedZoom=-1;
   private boolean alertNativeMute=false;
   private androidx.webkit.ScriptHandler alertZoomScript;
@@ -1270,6 +1280,29 @@ public class MainActivity extends Activity {
       .putInt("alert_x",Math.round(lp.leftMargin/getResources().getDisplayMetrics().density))
       .putInt("alert_y",Math.round(lp.topMargin/getResources().getDisplayMetrics().density)).apply();
   }
+  // The edit handles are enabled only by the protected map settings, never by touching the map.
+  private void startAlertEditing(){
+    if(!activityResumed||alertTile==null||alertTile.getVisibility()!=View.VISIBLE){
+      Toast.makeText(this,"Для редагування карта має бути видимою на головному екрані.",Toast.LENGTH_LONG).show();return;
+    }
+    handler.removeCallbacks(alertEditTick);
+    alertEditing=true;alertEditDeadline=SystemClock.elapsedRealtime()+ALERT_EDIT_DURATION_MS;
+    alertMoveHandle.setVisibility(View.VISIBLE);alertResizeHandle.setVisibility(View.VISIBLE);alertFinishHandle.setVisibility(View.VISIBLE);
+    alertMoveHandle.bringToFront();alertResizeHandle.bringToFront();alertFinishHandle.bringToFront();
+    alertEditTick.run();
+    Toast.makeText(this,"Перетягніть ✥ для переміщення або ↘ для зміни розміру. Режим вимкнеться через 1 хв.",Toast.LENGTH_LONG).show();
+  }
+  private void stopAlertEditing(boolean notify){
+    handler.removeCallbacks(alertEditTick);
+    if(!alertEditing)return;
+    alertEditing=false;alertEditDeadline=0;
+    alertSaveBounds();
+    if(alertMoveHandle!=null)alertMoveHandle.setVisibility(View.GONE);
+    if(alertResizeHandle!=null)alertResizeHandle.setVisibility(View.GONE);
+    if(alertFinishHandle!=null)alertFinishHandle.setVisibility(View.GONE);
+    if(screenNewsShowing)handler.post(()->updateNewsTextFlow());
+    if(notify)Toast.makeText(this,"Розміщення та розмір карти збережено",Toast.LENGTH_SHORT).show();
+  }
   private void setupAlertTile(){
     alertTile=new FrameLayout(this);alertTile.setClipChildren(true);
     alertWeb=new WebView(this);alertWeb.getSettings().setJavaScriptEnabled(true);
@@ -1289,23 +1322,32 @@ public class MainActivity extends Activity {
     alertTile.addView(edit,ep);edit.setVisibility(View.GONE);
     TextView resize=label("↘",24,true);resize.setGravity(Gravity.CENTER);resize.setBackground(bg(0xDD355A48,8));
     alertTile.addView(resize,new FrameLayout.LayoutParams(dp(48),dp(48),Gravity.BOTTOM|Gravity.RIGHT));resize.setVisibility(View.GONE);
+    edit.setContentDescription("Перемістити карту");resize.setContentDescription("Змінити розмір карти");
+    TextView finish=label("Готово · 60 с",13,true);finish.setGravity(Gravity.CENTER);
+    finish.setPadding(dp(8),0,dp(8),0);finish.setBackground(bg(0xF0355A48,8));
+    alertTile.addView(finish,new FrameLayout.LayoutParams(-2,dp(38),Gravity.TOP|Gravity.LEFT));finish.setVisibility(View.GONE);
+    finish.setOnClickListener(v->stopAlertEditing(true));
+    alertMoveHandle=edit;alertResizeHandle=resize;alertFinishHandle=finish;
     View.OnTouchListener move=new View.OnTouchListener(){float sx,sy;int x,y,w,h;
       @Override public boolean onTouch(View v,MotionEvent e){if(!alertEditing)return false;
+        if(SystemClock.elapsedRealtime()>=alertEditDeadline){stopAlertEditing(true);return true;}
         FrameLayout.LayoutParams lp=(FrameLayout.LayoutParams)alertTile.getLayoutParams();
         if(e.getAction()==MotionEvent.ACTION_DOWN){sx=e.getRawX();sy=e.getRawY();x=lp.leftMargin;y=lp.topMargin;w=lp.width;h=lp.height;return true;}
         if(e.getAction()==MotionEvent.ACTION_MOVE){int dx=(int)(e.getRawX()-sx),dy=(int)(e.getRawY()-sy);
-          if(v==resize){float ratio=(float)w/h;int nw=Math.max(dp(220),w+dx);nw=Math.min(nw,root.getWidth()-lp.leftMargin);
-            int nh=Math.round(nw/ratio);if(nh>root.getHeight()-lp.topMargin){nh=root.getHeight()-lp.topMargin;nw=Math.round(nh*ratio);}
+          if(v==resize){float ratio=(float)Math.max(1,w)/Math.max(1,h);
+            int maxW=root.getWidth()-lp.leftMargin,maxH=root.getHeight()-lp.topMargin;
+            if(maxW<1||maxH<1)return true;
+            int limit=Math.max(1,Math.min(maxW,Math.round(maxH*ratio)));
+            int delta=Math.abs(dx)>=Math.abs(dy*ratio)?dx:Math.round(dy*ratio);
+            int nw=Math.min(limit,Math.max(dp(220),w+delta));
+            int nh=Math.max(1,Math.min(maxH,Math.round(nw/ratio)));
             lp.width=nw;lp.height=nh;
           }else{lp.leftMargin=Math.max(0,Math.min(root.getWidth()-lp.width,x+dx));lp.topMargin=Math.max(0,Math.min(root.getHeight()-lp.height,y+dy));}
           alertTile.setLayoutParams(lp);if(screenNewsShowing)handler.post(()->updateNewsTextFlow());return true;}
-        if(e.getAction()==MotionEvent.ACTION_UP){alertSaveBounds();if(screenNewsShowing)handler.post(()->updateNewsTextFlow());return true;}return true;
+        if(e.getActionMasked()==MotionEvent.ACTION_UP||e.getActionMasked()==MotionEvent.ACTION_CANCEL){alertSaveBounds();if(screenNewsShowing)handler.post(()->updateNewsTextFlow());return true;}return true;
       }};
     edit.setOnTouchListener(move);resize.setOnTouchListener(move);
-    View.OnLongClickListener toggleEdit=v->{alertEditing=!alertEditing;edit.setVisibility(alertEditing?View.VISIBLE:View.GONE);
-      resize.setVisibility(alertEditing?View.VISIBLE:View.GONE);Toast.makeText(this,alertEditing?"Перетягніть ✥ або ↘. Утримуйте знову, щоб завершити.":"Положення збережено",Toast.LENGTH_LONG).show();return true;};
-    alertTile.setOnLongClickListener(toggleEdit);
-    alertWeb.setOnLongClickListener(toggleEdit);
+    // Deliberately no long-press edit listener on alertTile or alertWeb.
     root.addView(alertTile,alertLayout());
     applyAlertAppearance();
     loadAlertSource();
@@ -1314,6 +1356,7 @@ public class MainActivity extends Activity {
     if(alertTile==null)return;
     boolean show=getPreferences(0).getBoolean("alert_visible",true) && (!screenNewsShowing||getPreferences(0).getBoolean("alert_in_news",true));
     alertTile.setVisibility(show&&!inManual()&&!silenceActive&&!siteOpen&&!birthdayShowing&&gameOverlay==null?View.VISIBLE:View.GONE);
+    if(alertTile.getVisibility()!=View.VISIBLE)stopAlertEditing(false);
     String style=getPreferences(0).getString("alert_style","tile");
     int opacity=getPreferences(0).getInt("alert_opacity",50);
     if(style.equals("none")){alertTile.setBackgroundColor(Color.TRANSPARENT);alertTile.setElevation(0);}
@@ -1328,6 +1371,9 @@ public class MainActivity extends Activity {
     LinearLayout box=new LinearLayout(this);box.setOrientation(LinearLayout.VERTICAL);box.setPadding(dp(22),dp(12),dp(22),dp(12));
     Switch visible=new Switch(glassContext());visible.setText("Показувати карту");visible.setChecked(prefs.getBoolean("alert_visible",true));box.addView(visible);
     Switch inNews=new Switch(glassContext());inNews.setText("Відображати у новині");inNews.setChecked(prefs.getBoolean("alert_in_news",true));box.addView(inNews);
+    Button editBounds=new Button(glassContext());editBounds.setText("Змінити розмір і розміщення (1 хв)");box.addView(editBounds);
+    editBounds.setEnabled(visible.isChecked());
+    visible.setOnCheckedChangeListener((button,checked)->editBounds.setEnabled(checked));
     TextView sourceTitle=new TextView(this);sourceTitle.setText("Джерело карти");sourceTitle.setTextSize(16);
     sourceTitle.setPadding(0,dp(14),0,0);box.addView(sourceTitle);
     final int[] sourceSelection={alertSource()};
@@ -1381,13 +1427,20 @@ public class MainActivity extends Activity {
     TextView opLabel=new TextView(this);opLabel.setText("Непрозорість плитки: "+prefs.getInt("alert_opacity",50)+"%");box.addView(opLabel);
     SeekBar op=new SeekBar(glassContext());op.setMax(80);op.setProgress(prefs.getInt("alert_opacity",50)-10);box.addView(op);
     op.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener(){public void onProgressChanged(SeekBar b,int v,boolean user){opLabel.setText("Непрозорість плитки: "+(v+10)+"%");}public void onStartTrackingTouch(SeekBar b){}public void onStopTrackingTouch(SeekBar b){}});
-    TextView hint=new TextView(this);hint.setText("Утримуйте карту 2 секунди для переміщення та зміни розміру. Сайт може не підтримувати вбудовування в WebView.");box.addView(hint);
+    TextView hint=new TextView(this);hint.setText("Редагування розміру та розміщення доступне лише після натискання кнопки в налаштуваннях. Через 1 хв зміни зберігаються автоматично. Сайт може не підтримувати вбудовування в WebView.");box.addView(hint);
     ScrollView scroll=new ScrollView(this);scroll.addView(box);
-    new GlassBuilder().setTitle("Налаштування карти").setView(scroll)
-      .setPositiveButton("Зберегти",(d,w)->{prefs.edit().putBoolean("alert_visible",visible.isChecked()).putBoolean("alert_in_news",inNews.isChecked())
+    Runnable save=()->{prefs.edit().putBoolean("alert_visible",visible.isChecked()).putBoolean("alert_in_news",inNews.isChecked())
         .putInt("alert_source",sourceSelection[0]).putInt("dimap_zoom",zoomSelection[0]).putInt("alert_interval",values[intervals.getSelectedItemPosition()])
-        .putString("alert_style",keys[styles.getSelectedItemPosition()]).putInt("alert_opacity",op.getProgress()+10).apply();loadAlertSource();applyAlertAppearance();})
-      .setNegativeButton("Скасувати",null).show();
+        .putString("alert_style",keys[styles.getSelectedItemPosition()]).putInt("alert_opacity",op.getProgress()+10).apply();loadAlertSource();applyAlertAppearance();};
+    AlertDialog dialog=new GlassBuilder().setTitle("Налаштування карти").setView(scroll)
+      .setPositiveButton("Зберегти",(d,w)->save.run()).setNegativeButton("Скасувати",null).create();
+    editBounds.setOnClickListener(v->{
+      if(!visible.isChecked())return;
+      save.run();dialog.dismiss();
+      if(siteOpen)showVideo();
+      startAlertEditing();
+    });
+    showGlass(dialog,false);
   }
 
   private String appVersion(){
@@ -1649,21 +1702,46 @@ public class MainActivity extends Activity {
   private interface PinCheck {String check(String pin);}
   private interface PinAccepted {void accept(String pin);}
 
+  // Large panels use a discreet, narrow keypad; phones keep comfortable touch targets.
+  private boolean compactPinDisplay(){
+    android.content.res.Configuration c=getResources().getConfiguration();
+    boolean television=(c.uiMode&android.content.res.Configuration.UI_MODE_TYPE_MASK)
+      ==android.content.res.Configuration.UI_MODE_TYPE_TELEVISION;
+    return television||c.smallestScreenWidthDp>=600||(c.screenWidthDp>=1000&&c.screenHeightDp>=500);
+  }
+  private void sizePinWindow(AlertDialog dialog){
+    if(dialog==null||dialog.getWindow()==null)return;
+    int width=getResources().getDisplayMetrics().widthPixels;
+    int available=Math.max(dp(160),width-dp(24));
+    int wanted=compactPinDisplay()?Math.min(dp(260),Math.max(dp(225),Math.round(width*0.20f))):Math.min(dp(440),available);
+    dialog.getWindow().setLayout(Math.min(available,wanted),WindowManager.LayoutParams.WRAP_CONTENT);
+  }
+  @Override public void onConfigurationChanged(android.content.res.Configuration config){
+    super.onConfigurationChanged(config);
+    if(pinDialog!=null&&pinDialog.isShowing())sizePinWindow(pinDialog);
+    if(alertEditing)stopAlertEditing(false);
+  }
   // A touch keypad works even if the kiosk has no configured Android keyboard.
   private void showPinPad(String title,String message,PinCheck check,PinAccepted accepted,Runnable cancelled){
     if(isFinishing()||isDestroyed()||(pinDialog!=null&&pinDialog.isShowing()))return;
+    boolean compact=compactPinDisplay();
     LinearLayout column=new LinearLayout(glassContext());column.setOrientation(LinearLayout.VERTICAL);
-    column.setPadding(dp(16),dp(8),dp(16),dp(8));
+    column.setPadding(dp(compact?8:16),dp(compact?2:8),dp(compact?8:16),dp(compact?3:8));
     ScrollView scroll=new ScrollView(glassContext());scroll.addView(column);
-    TextView hint=label(message,15,false);hint.setTextColor(GLASS_MUTED);hint.setGravity(Gravity.CENTER);
+    TextView hint=label(message,compact?11:15,false);hint.setTextColor(GLASS_MUTED);hint.setGravity(Gravity.CENTER);
     column.addView(hint,new LinearLayout.LayoutParams(-1,-2));
-    TextView dots=label("",30,true);dots.setGravity(Gravity.CENTER);dots.setPadding(0,dp(8),0,dp(8));
-    column.addView(dots,new LinearLayout.LayoutParams(-1,dp(58)));
-    TextView status=label("",14,false);status.setGravity(Gravity.CENTER);
-    status.setTextColor(0xFFFFA49B);status.setMinHeight(dp(36));column.addView(status,new LinearLayout.LayoutParams(-1,-2));
+    TextView dots=label("",compact?19:30,true);dots.setGravity(Gravity.CENTER);dots.setPadding(0,dp(compact?3:8),0,dp(compact?3:8));
+    column.addView(dots,new LinearLayout.LayoutParams(-1,dp(compact?34:58)));
+    TextView status=label("",compact?11:14,false);status.setGravity(Gravity.CENTER);
+    status.setTextColor(0xFFFFA49B);status.setMinHeight(dp(compact?18:36));column.addView(status,new LinearLayout.LayoutParams(-1,-2));
     StringBuilder typed=new StringBuilder(4);
-    AlertDialog dialog=new GlassBuilder().setTitle(title).setView(scroll)
-      .setNegativeButton("Скасувати",null).setPositiveButton("Підтвердити",null).create();
+    AlertDialog.Builder builder=new GlassBuilder().setView(scroll)
+      .setNegativeButton("Скасувати",null).setPositiveButton("Підтвердити",null);
+    if(compact){
+      TextView heading=label(title,15,true);heading.setGravity(Gravity.CENTER);heading.setPadding(dp(8),dp(9),dp(8),dp(5));
+      builder.setCustomTitle(heading);
+    }else builder.setTitle(title);
+    AlertDialog dialog=builder.create();
     pinDialog=dialog;
     Runnable refresh=()->{
       StringBuilder masked=new StringBuilder();
@@ -1677,10 +1755,10 @@ public class MainActivity extends Activity {
       LinearLayout row=new LinearLayout(glassContext());row.setGravity(Gravity.CENTER);
       column.addView(row,new LinearLayout.LayoutParams(-1,-2));
       for(String key:rowKeys){
-        TextView button=label(key,key.equals("Очистити")?13:25,true);button.setGravity(Gravity.CENTER);
+        TextView button=label(key,key.equals("Очистити")?(compact?9:13):(compact?17:25),true);button.setGravity(Gravity.CENTER);
         button.setBackground(glassTile());button.setFocusable(true);
         if(key.equals("⌫"))button.setContentDescription("Видалити останню цифру");
-        LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(0,dp(48),1);lp.setMargins(dp(4),dp(3),dp(4),dp(3));row.addView(button,lp);
+        LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(0,dp(compact?33:48),1);lp.setMargins(dp(compact?2:4),dp(compact?2:3),dp(compact?2:4),dp(compact?2:3));row.addView(button,lp);
         button.setOnClickListener(v->{
           if(key.equals("Очистити"))typed.setLength(0);
           else if(key.equals("⌫")){if(typed.length()>0)typed.deleteCharAt(typed.length()-1);}
@@ -1697,6 +1775,13 @@ public class MainActivity extends Activity {
       if(!completed[0]&&cancelled!=null&&!isFinishing()&&!isDestroyed())cancelled.run();
     });
     showGlass(dialog,false);
+    sizePinWindow(dialog);
+    if(compact){
+      for(int which:new int[]{AlertDialog.BUTTON_POSITIVE,AlertDialog.BUTTON_NEGATIVE}){
+        Button button=dialog.getButton(which);button.setTextSize(11);button.setMinHeight(dp(34));button.setMinimumHeight(dp(34));
+        button.setPadding(dp(5),0,dp(5),0);
+      }
+    }
     // Prevent PIN dialogs from being captured in screenshots or the recent-apps preview.
     dialog.getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
     status.setTextColor(0xFFFFA49B);
@@ -1717,6 +1802,7 @@ public class MainActivity extends Activity {
   // re-prompt, but closing the menu and opening it again always does.
   private void requestSettings(){
     if(inManual()||silenceActive)return;
+    stopAlertEditing(false);
     if(!menuPinEnabled()){settings();return;}
     showPinPad("Захищене меню","Введіть PIN-код для входу в налаштування.",this::verifyMenuPin,
       pin->settings(),null);
@@ -3391,8 +3477,8 @@ public class MainActivity extends Activity {
     if(!inManual()&&!silenceActive&&!screenNewsShowing&&!birthdayShowing&&gameOverlay==null){updateVisibility();applyAlertAppearance();updateSeasonVisibility();}
     resumeYoutubeIfHome();
     if(!inManual()&&!youtubeReplacesBackground()&&!silenceActive&&!siteOpen&&!birthdayShowing&&gameOverlay==null&&!screenNewsShowing&&video!=null&&!playlist.isEmpty()&&!video.isPlaying())video.start();}
-  @Override protected void onPause(){activityResumed=false;if(inManual())finishManual(false);syncYoutubePlayback();if(video!=null&&video.isPlaying())video.pause();super.onPause();}
-  @Override protected void onDestroy(){handler.removeCallbacks(newsPoll);handler.removeCallbacks(closeScreenNews);handler.removeCallbacks(nextNewsPhoto);unregisterUpdateReceiver();dismissUpdateProgress();handler.removeCallbacksAndMessages(null);
+  @Override protected void onPause(){activityResumed=false;stopAlertEditing(false);if(inManual())finishManual(false);syncYoutubePlayback();if(video!=null&&video.isPlaying())video.pause();super.onPause();}
+  @Override protected void onDestroy(){stopAlertEditing(false);handler.removeCallbacks(newsPoll);handler.removeCallbacks(closeScreenNews);handler.removeCallbacks(nextNewsPhoto);unregisterUpdateReceiver();dismissUpdateProgress();handler.removeCallbacksAndMessages(null);
     activityResumed=false;endSilence();stopYoutube();handler.removeCallbacks(gameIdle);handler.removeCallbacks(tickerFrame);if(tickerText!=null)tickerText.clearAnimation();if(web!=null)web.destroy();if(alertWeb!=null)alertWeb.destroy();stopBirthdayMusic();stopGameSound();super.onDestroy();}
   // Зовнішня папка залишається для фото ювілярів, хвилини мовчання та резервного читання старих ресурсів.
   private Uri gameFile(String... parts){
