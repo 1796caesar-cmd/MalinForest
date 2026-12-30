@@ -351,6 +351,7 @@ public class MainActivity extends Activity {
         case 6: c.drawRoundRect(4,15,28,28,2,2,paint);lines(c,4,20,10,23,16,20,22,23,28,20);for(int x:new int[]{9,16,23}){lines(c,x,15,x,9);lines(c,x,6,x+1,4);}break;
         case 7: c.drawRect(5,14,27,28,paint);c.drawRect(3,9,29,14,paint);lines(c,16,9,16,28);c.drawOval(7,3,16,9,paint);c.drawOval(16,3,25,9,paint);break;
         case 8: c.drawRoundRect(12,15,20,28,1,1,paint);Path flame=new Path();flame.moveTo(16,14);flame.cubicTo(9,10,17,7,17,3);flame.cubicTo(24,10,20,14,16,14);c.drawPath(flame,paint);lines(c,8,29,24,29);break;
+        case 10: c.drawRoundRect(6,14,26,29,3,3,paint);c.drawArc(10,3,22,23,180,180,false,paint);lines(c,10,13,10,14);lines(c,22,13,22,14);c.drawCircle(16,20,1.5f,paint);lines(c,16,22,16,25);break;
         default:c.drawRoundRect(4,4,28,28,2,2,paint);c.drawRect(8,8,14,15,paint);lines(c,18,8,24,8);lines(c,18,12,24,12);lines(c,8,19,24,19);lines(c,8,23,24,23);break;
       }c.restore();
     }
@@ -491,14 +492,14 @@ public class MainActivity extends Activity {
     weather.setMaxLines(1);weatherBox.addView(weather);
     forecast=label("",13,false);forecast.setTextColor(0xFFBED7C7);
     forecast.setGravity(Gravity.RIGHT);forecast.setMaxLines(2);weatherBox.addView(forecast);
-    top.setOnLongClickListener(v->{settings();return true;});
+    top.setOnLongClickListener(v->{requestSettings();return true;});
     topPanel=top;root.addView(top,new FrameLayout.LayoutParams(-1,dp(86),Gravity.TOP));
 
     video.setOnCompletionListener(mp->playNext());
     video.setOnErrorListener((mp,what,extra)->{handler.postDelayed(this::playNext,500);return true;});
     videoLayer.setOnClickListener(v->showSite());video.setOnClickListener(v->showSite());
     prompt.setOnClickListener(v->{if(screenNewsShowing)openDisplayedNews();else showSite();});empty.setOnClickListener(v->showSite());
-    prompt.setOnLongClickListener(v->{settings();return true;});
+    prompt.setOnLongClickListener(v->{requestSettings();return true;});
     gamesButton=label("🎮 ІНТЕРАКТИВНІ ІГРИ",17,true);gamesButton.setGravity(Gravity.CENTER);
     gamesButton.setPadding(dp(16),dp(12),dp(16),dp(12));gamesButton.setBackground(bg(0xEE226A3B,14));
     FrameLayout.LayoutParams gb=new FrameLayout.LayoutParams(-2,-2,Gravity.RIGHT|Gravity.BOTTOM);gb.setMargins(0,0,dp(16),dp(65));
@@ -1590,13 +1591,176 @@ public class MainActivity extends Activity {
       .setPositiveButton("OK",null).show();}
   }
 
+  // PIN protects access to the menu, not the normal information panel or games.
+  private static final String MENU_PIN_PREF="menu_pin_verifier_v1";
+  private AlertDialog pinDialog;
+  private int pinFailedAttempts=0;
+  private long pinRetryAfter=0;
+
+  // Keep only a random salt and a derived verifier in private preferences.
+  // PBKDF2WithHmacSHA1 is supported on every Android version targeted by this app.
+  private static final class MenuPin {
+    static boolean valid(String pin){return pin!=null&&pin.matches("[0-9]{4}");}
+    static byte[] derive(String pin,byte[] salt) throws java.security.GeneralSecurityException {
+      javax.crypto.spec.PBEKeySpec spec=new javax.crypto.spec.PBEKeySpec(pin.toCharArray(),salt,60000,256);
+      try{return javax.crypto.SecretKeyFactory.getInstance("PBKDF2WithHmacSHA1").generateSecret(spec).getEncoded();}
+      finally{spec.clearPassword();}
+    }
+    static String hex(byte[] bytes){
+      char[] digits="0123456789abcdef".toCharArray(), out=new char[bytes.length*2];
+      for(int i=0;i<bytes.length;i++){out[i*2]=digits[(bytes[i]>>4)&15];out[i*2+1]=digits[bytes[i]&15];}
+      return new String(out);
+    }
+    static byte[] unhex(String text){
+      if(text.length()%2!=0)throw new IllegalArgumentException("Invalid hex");
+      byte[] bytes=new byte[text.length()/2];
+      for(int i=0;i<bytes.length;i++){
+        int hi=Character.digit(text.charAt(i*2),16),lo=Character.digit(text.charAt(i*2+1),16);
+        if(hi<0||lo<0)throw new IllegalArgumentException("Invalid hex");
+        bytes[i]=(byte)((hi<<4)|lo);
+      }
+      return bytes;
+    }
+    static String create(String pin) throws java.security.GeneralSecurityException {
+      if(!valid(pin))throw new IllegalArgumentException("Invalid PIN");
+      byte[] salt=new byte[16];new java.security.SecureRandom().nextBytes(salt);
+      return hex(salt)+":"+hex(derive(pin,salt));
+    }
+    static boolean matches(String pin,String stored){
+      if(!valid(pin)||stored==null||!stored.matches("[0-9a-f]{32}:[0-9a-f]{64}"))return false;
+      try{
+        String[] parts=stored.split(":");
+        return java.security.MessageDigest.isEqual(unhex(parts[1]),derive(pin,unhex(parts[0])));
+      }catch(Exception e){return false;}
+    }
+  }
+  private boolean menuPinEnabled(){return getPreferences(0).contains(MENU_PIN_PREF);}
+  private void resetPinAttempts(){pinFailedAttempts=0;pinRetryAfter=0;}
+  private String verifyMenuPin(String pin){
+    long left=pinRetryAfter-SystemClock.elapsedRealtime();
+    if(left>0)return "Забагато спроб. Зачекайте "+((left+999)/1000)+" с.";
+    if(MenuPin.matches(pin,getPreferences(0).getString(MENU_PIN_PREF,null))){resetPinAttempts();return null;}
+    if(++pinFailedAttempts>=5){
+      pinFailedAttempts=0;pinRetryAfter=SystemClock.elapsedRealtime()+30000L;
+      return "Неправильний PIN-код. Повторіть через 30 с.";
+    }
+    return "Неправильний PIN-код. Спробуйте ще раз.";
+  }
+  private interface PinCheck {String check(String pin);}
+  private interface PinAccepted {void accept(String pin);}
+
+  // A touch keypad works even if the kiosk has no configured Android keyboard.
+  private void showPinPad(String title,String message,PinCheck check,PinAccepted accepted,Runnable cancelled){
+    if(isFinishing()||isDestroyed()||(pinDialog!=null&&pinDialog.isShowing()))return;
+    LinearLayout column=new LinearLayout(glassContext());column.setOrientation(LinearLayout.VERTICAL);
+    column.setPadding(dp(16),dp(8),dp(16),dp(8));
+    ScrollView scroll=new ScrollView(glassContext());scroll.addView(column);
+    TextView hint=label(message,15,false);hint.setTextColor(GLASS_MUTED);hint.setGravity(Gravity.CENTER);
+    column.addView(hint,new LinearLayout.LayoutParams(-1,-2));
+    TextView dots=label("",30,true);dots.setGravity(Gravity.CENTER);dots.setPadding(0,dp(8),0,dp(8));
+    column.addView(dots,new LinearLayout.LayoutParams(-1,dp(58)));
+    TextView status=label("",14,false);status.setGravity(Gravity.CENTER);
+    status.setTextColor(0xFFFFA49B);status.setMinHeight(dp(36));column.addView(status,new LinearLayout.LayoutParams(-1,-2));
+    StringBuilder typed=new StringBuilder(4);
+    AlertDialog dialog=new GlassBuilder().setTitle(title).setView(scroll)
+      .setNegativeButton("Скасувати",null).setPositiveButton("Підтвердити",null).create();
+    pinDialog=dialog;
+    Runnable refresh=()->{
+      StringBuilder masked=new StringBuilder();
+      for(int i=0;i<4;i++){if(i>0)masked.append("  ");masked.append(i<typed.length()?"●":"○");}
+      dots.setText(masked.toString());dots.setContentDescription("Введено "+typed.length()+" з 4 цифр");
+      Button confirm=dialog.getButton(AlertDialog.BUTTON_POSITIVE);
+      if(confirm!=null)confirm.setEnabled(typed.length()==4);
+    };
+    String[][] keypad={{"1","2","3"},{"4","5","6"},{"7","8","9"},{"Очистити","0","⌫"}};
+    for(String[] rowKeys:keypad){
+      LinearLayout row=new LinearLayout(glassContext());row.setGravity(Gravity.CENTER);
+      column.addView(row,new LinearLayout.LayoutParams(-1,-2));
+      for(String key:rowKeys){
+        TextView button=label(key,key.equals("Очистити")?13:25,true);button.setGravity(Gravity.CENTER);
+        button.setBackground(glassTile());button.setFocusable(true);
+        if(key.equals("⌫"))button.setContentDescription("Видалити останню цифру");
+        LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(0,dp(48),1);lp.setMargins(dp(4),dp(3),dp(4),dp(3));row.addView(button,lp);
+        button.setOnClickListener(v->{
+          if(key.equals("Очистити"))typed.setLength(0);
+          else if(key.equals("⌫")){if(typed.length()>0)typed.deleteCharAt(typed.length()-1);}
+          else if(typed.length()<4)typed.append(key);
+          status.setText("");refresh.run();
+        });
+      }
+    }
+    final boolean[] completed={false};
+    dialog.setCanceledOnTouchOutside(false);
+    dialog.setOnDismissListener(d->{
+      typed.setLength(0);
+      if(pinDialog==dialog)pinDialog=null;
+      if(!completed[0]&&cancelled!=null&&!isFinishing()&&!isDestroyed())cancelled.run();
+    });
+    showGlass(dialog,false);
+    // Prevent PIN dialogs from being captured in screenshots or the recent-apps preview.
+    dialog.getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
+    status.setTextColor(0xFFFFA49B);
+    dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v->{
+      String pin=typed.toString();
+      if(!MenuPin.valid(pin))return;
+      String error=check.check(pin);
+      if(error!=null){typed.setLength(0);status.setText(error);refresh.run();return;}
+      completed[0]=true;
+      dialog.dismiss();
+      // Clear the reference before proceeding even if onDismiss is delivered asynchronously.
+      if(pinDialog==dialog)pinDialog=null;
+      if(accepted!=null&&!isFinishing()&&!isDestroyed())accepted.accept(pin);
+    });
+    refresh.run();
+  }
+  // External entry points go through this gate. Returning from a submenu does not
+  // re-prompt, but closing the menu and opening it again always does.
+  private void requestSettings(){
+    if(inManual()||silenceActive)return;
+    if(!menuPinEnabled()){settings();return;}
+    showPinPad("Захищене меню","Введіть PIN-код для входу в налаштування.",this::verifyMenuPin,
+      pin->settings(),null);
+  }
+  private void pinSettings(){
+    if(inManual()||silenceActive)return;
+    boolean enabled=menuPinEnabled();
+    String[] options=enabled?new String[]{"Змінити PIN-код","Зняти PIN-код"}:new String[]{"Встановити PIN-код"};
+    new GlassBuilder().setTitle("Захист PIN-кодом")
+      .setItems(options,(d,which)->{
+        if(!enabled){newMenuPin(false);return;}
+        boolean remove=which==1;
+        showPinPad(remove?"Зняти PIN-код":"Змінити PIN-код","Введіть поточний PIN-код.",pin->{
+          String error=verifyMenuPin(pin);
+          if(error!=null)return error;
+          if(remove&&!getPreferences(0).edit().remove(MENU_PIN_PREF).commit())return "Не вдалося зберегти зміни. Спробуйте ще раз.";
+          return null;
+        },pin->{
+          if(remove){resetPinAttempts();Toast.makeText(this,"Захист PIN-кодом вимкнено",Toast.LENGTH_SHORT).show();pinSettings();}
+          else newMenuPin(true);
+        },this::pinSettings);
+      }).setNegativeButton("Назад",(d,w)->settings()).show();
+  }
+  private void newMenuPin(boolean changing){
+    showPinPad(changing?"Змінити PIN-код":"Встановити PIN-код","Введіть новий чотиризначний PIN-код.",pin->null,
+      first->showPinPad("Підтвердження PIN-коду","Введіть новий PIN-код повторно.",second->{
+        if(!first.equals(second))return "PIN-коди не збігаються. Спробуйте ще раз.";
+        try{
+          String verifier=MenuPin.create(second);
+          if(!getPreferences(0).edit().putString(MENU_PIN_PREF,verifier).commit())return "Не вдалося зберегти PIN-код. Спробуйте ще раз.";
+          return null;
+        }catch(Exception e){return "Не вдалося встановити PIN-код. Спробуйте ще раз.";}
+      },second->{
+        resetPinAttempts();Toast.makeText(this,changing?"PIN-код змінено":"Захист PIN-кодом увімкнено",Toast.LENGTH_SHORT).show();pinSettings();
+      },this::pinSettings),this::pinSettings);
+  }
+
   private void settings(){
     if(inManual()||silenceActive)return;
-    String[] names={"Файли","Відображення елементів","Розклад та час","Звуки та відео","Ручний запуск","Оновлення додатка"};
-    String[] details={"Папки, Excel та джерела даних","Елементи головного екрана","Привітання, таймери та події","Гучність і відтворення","Привітання та новини","Версія "+appVersion()};
-    int[] icons={0,1,2,3,4,5};
+    String[] names={"Файли","Відображення елементів","Розклад та час","Звуки та відео","Ручний запуск","Оновлення додатка","Захист PIN-кодом"};
+    String[] details={"Папки, Excel та джерела даних","Елементи головного екрана","Привітання, таймери та події","Гучність і відтворення","Привітання та новини","Версія "+appVersion(),menuPinEnabled()?"Захист увімкнено":"Захист вимкнено"};
+    int[] icons={0,1,2,3,4,5,10};
     final AlertDialog[] holder=new AlertDialog[1];
-    Runnable[] actions={this::filesSettings,this::elementsSettings,this::scheduleSettings,this::mediaSettings,this::manualSettings,this::updateSettings};
+    Runnable[] actions={this::filesSettings,this::elementsSettings,this::scheduleSettings,this::mediaSettings,this::manualSettings,this::updateSettings,this::pinSettings};
     View menu=glassGrid(names,details,icons,false,index->{holder[0].dismiss();if(!inManual()&&!silenceActive)actions[index].run();});
     holder[0]=new GlassBuilder().setTitle("Налаштування MalinForest").setView(menu).setNegativeButton("Закрити",null).create();
     showGlass(holder[0],true);
@@ -3221,7 +3385,7 @@ public class MainActivity extends Activity {
   }).start();}
   private String degrees(double v){return (v>0?"+":"")+Math.round(v);}
   private String symbol(int code){if(code==0)return "☀";if(code<=3)return "⛅";if(code<=48)return "☁";if(code<=67)return "🌧";if(code<=77)return "❄";return "🌦";}
-  @Override public void onBackPressed(){if(inManual()){finishManual(true);return;}if(silenceActive)return;if(gameOverlay!=null){closeGames();return;}if(siteOpen){if(web.canGoBack()&&!"about:blank".equals(web.getUrl()))web.goBack();else showVideo();}else settings();}
+  @Override public void onBackPressed(){if(inManual()){finishManual(true);return;}if(silenceActive)return;if(gameOverlay!=null){closeGames();return;}if(siteOpen){if(web.canGoBack()&&!"about:blank".equals(web.getUrl()))web.goBack();else showVideo();}else requestSettings();}
   @Override protected void onResume(){super.onResume();immersive();activityResumed=true;
     refreshYoutubeMode(false);
     if(!inManual()&&!silenceActive&&!screenNewsShowing&&!birthdayShowing&&gameOverlay==null){updateVisibility();applyAlertAppearance();updateSeasonVisibility();}
